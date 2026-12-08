@@ -1,0 +1,42 @@
+# TVAC monitor settings
+# Paths can be absolute (C:/Users/...) or relative to the folder of this file.
+# Use forward slashes / in paths, also on Windows.
+
+[repos]
+graphtec = "../gl840-repo"        # folder that contains gl840.py
+rigol    = "../rigol-repo"        # folder that contains rigol_dp832.py
+# Leave a path empty ("") to use the driver installed with pip instead.
+
+[graphtec]
+ip = "192.168.178.122"
+channels = [14, 15, 16, 18, 20]   # thermocouple channels to read and plot
+period_s = 1.0                    # seconds between reads
+
+[rigol]
+ip = "192.168.178.111"
+name = "PSU 1"
+channels = [1, 2]                 # supply channels to show
+heater_channel = 2                # channel that powers the heater (switched off on a trip)
+
+[rigol.channel_settings.1]
+voltage = 24.0
+ovp = 25.0
+current = 0.5
+ocp = 0.4
+
+[rigol.channel_settings.2]
+voltage = 24.0
+ovp = 25.0
+current = 0.4
+ocp = 0.5
+
+[failsafe]
+t_max = 50.0                      # degC, trip limit (can also be changed in the window)
+warn_margin = 5.0                 # degC, tiles turn orange this close to the limit
+max_data_age_s = 5.0              # s, trip if the GL840 stops answering this long
+
+[camera]
+enabled = true
+index = 0                         # 0 = first camera; try 1 if the PC has a built-in webcam
+fps = 15                          # frames per second shown in the window
+snapshot_dir = "snapshots"
