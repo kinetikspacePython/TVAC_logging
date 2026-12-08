@@ -11,13 +11,13 @@
 git_exe = ""                      # leave empty: finds git on PATH, from GitHub Desktop or Git for Windows
 
 [repos.graphtec]
-path = "../gl840-repo"            # contains gl840.py
-ref = "dev1.0"
+path = "../graphtec_gl840"            # contains gl840.py
+ref = "main"
 allow_dirty = false
 
 [repos.rigol]
-path = "../rigol-repo"            # contains rigol_dp832.py
-ref = "dev1.0"
+path = "../rigol_dp832"            # contains rigol_dp832.py
+ref = "main"
 allow_dirty = false
 
 [graphtec]
@@ -32,14 +32,14 @@ name = "PSU 1"
 command_gap_s = 0.15              # s, pause after every command to the Rigol (they never overlap)
 settle_s = 1.5                    # s, pause after connecting before the first command
 channels = [1, 2]                 # supply channels to show
-heater_channels = [2]             # channels that power heaters: switched OFF on a trip, locked when unsafe
+heater_channels = [1]             # channels that power heaters: switched OFF on a trip, locked when unsafe
                                   # (all channels in 'channels' get ON/OFF buttons in the window)
 
 [rigol.channel_settings.1]
 voltage = 24.0
 ovp = 25.0
-current = 0.5
-ocp = 0.4
+current = 0.4
+ocp = 0.5
 
 [rigol.channel_settings.2]
 voltage = 24.0
@@ -48,7 +48,7 @@ current = 0.4
 ocp = 0.5
 
 [failsafe]
-t_max = 50.0                      # degC, trip limit (only set here)
+t_max = 30.0                      # degC, trip limit (only set here)
 rearm_margin = 2.0                # degC, re-arm only when all channels are this far below t_max
 warn_margin = 5.0                 # degC, tiles turn orange this close to the limit
 max_data_age_s = 5.0              # s, trip if the GL840 stops answering this long
@@ -56,7 +56,7 @@ max_data_age_s = 5.0              # s, trip if the GL840 stops answering this lo
 [camera]
 enabled = true
 # Camera on another PC: run camera_server.py there and put its address here:
-source = "http://192.168.178.50:8080/video"
+source = "http://192.168.178.58:8080/video"
 # Camera plugged into this PC instead: a number, 0 = first camera (try 1 if there is a built-in webcam)
 # source = 0
 fps = 15                          # frames per second shown in the window
