@@ -2,21 +2,38 @@
 # Paths can be absolute (C:/Users/...) or relative to the folder of this file.
 # Use forward slashes / in paths, also on Windows.
 
+# Driver repos. path = folder that contains the driver file.
+# ref = tag, branch or commit the folder must be checked out at; the monitor refuses to start otherwise.
+#       Leave ref empty ("") to skip the check. Leave path empty to use a driver installed with pip.
+# allow_dirty = true lets it start with uncommitted changes (for development only).
+
 [repos]
-graphtec = "../gl840-repo"        # folder that contains gl840.py
-rigol    = "../rigol-repo"        # folder that contains rigol_dp832.py
-# Leave a path empty ("") to use the driver installed with pip instead.
+git_exe = ""                      # leave empty: finds git on PATH, from GitHub Desktop or Git for Windows
+
+[repos.graphtec]
+path = "../graphtec_gl840"            # contains gl840.py
+ref = "main"
+allow_dirty = false
+
+[repos.rigol]
+path = "."            # contains rigol_dp832.py
+ref = ""
+allow_dirty = false
 
 [graphtec]
 ip = "192.168.178.122"
-channels = [14, 15, 16, 18, 20]   # thermocouple channels to read and plot
+port = 8023                       # TCP command port of the GL840
+channels = [11, 14, 15, 16, 18, 20]   # thermocouple channels to read and plot
 period_s = 1.0                    # seconds between reads
 
 [rigol]
 ip = "192.168.178.111"
 name = "PSU 1"
+command_gap_s = 0.15              # s, pause after every command to the Rigol (they never overlap)
+settle_s = 1.5                    # s, pause after connecting before the first command
 channels = [1, 2]                 # supply channels to show
-heater_channel = 2                # channel that powers the heater (switched off on a trip)
+heater_channels = [2]             # channels that power heaters: switched OFF on a trip, locked when unsafe
+                                  # (all channels in 'channels' get ON/OFF buttons in the window)
 
 [rigol.channel_settings.1]
 voltage = 24.0
@@ -31,12 +48,21 @@ current = 0.4
 ocp = 0.5
 
 [failsafe]
-t_max = 50.0                      # degC, trip limit (can also be changed in the window)
+t_max = 30.0                      # degC, trip limit (only set here)
+rearm_margin = 2.0                # degC, re-arm only when all channels are this far below t_max
 warn_margin = 5.0                 # degC, tiles turn orange this close to the limit
 max_data_age_s = 5.0              # s, trip if the GL840 stops answering this long
 
 [camera]
 enabled = true
-index = 0                         # 0 = first camera; try 1 if the PC has a built-in webcam
+# Camera on another PC: run camera_server.py there and put its address here:
+source = "http://192.168.178.50:8080/video"
+# Camera plugged into this PC instead: a number, 0 = first camera (try 1 if there is a built-in webcam)
+# source = 0
 fps = 15                          # frames per second shown in the window
-snapshot_dir = "snapshots"
+panel_width = 320                 # width of the camera panel in pixels
+snapshot_dir = "snapshots"        # relative to this file's folder
+
+[logging]
+data_dir = "."                    # where Start log saves its files; "." = the folder of this settings file
+period_s = 1.0                    # seconds between logged rows
