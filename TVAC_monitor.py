@@ -218,6 +218,7 @@ MAX_DATA_AGE    = cfg["failsafe"].get("max_data_age_s", 5.0)
 _cam            = cfg.get("camera", {})
 CAMERA_SOURCE   = _cam.get("source", _cam.get("index", 0)) if _cam.get("enabled", False) else None
 CAMERA_FPS      = _cam.get("fps", 15)
+CAMERA_RETRY    = _cam.get("retry_s", 10)               # s between reconnect tries after the camera dropped
 CAMERA_WIDTH    = _cam.get("panel_width", 320)
 SNAPSHOT_DIR    = folder(_cam.get("snapshot_dir", "snapshots"))
 
@@ -322,7 +323,8 @@ class Alarm:
 #===========================================================
 #   6. CAMERA
 #   Reads pictures in a background thread; the window shows
-#   the newest one. Keeps retrying every 3 s if it drops.
+#   the newest one. Connect tries once. If the camera drops
+#   later, it retries every CAMERA_RETRY s until Disconnect.
 #===========================================================
 
 class Camera:
@@ -330,11 +332,11 @@ class Camera:
     def __init__(self, source):
         self.source = source                         # number = USB, "http://..." = network stream
         self.log = log.getLogger("Camera")
+        self.state = "connecting"                    # connecting / connected / reconnecting / failed
         self._frame = None
         self.last_frame_time = 0.0
         self._lock = threading.Lock()
         self._running = False
-        self._was_ok = None                          # to log "lost" / "OK" only once each
 
     #===========================================================
 
@@ -366,9 +368,9 @@ class Camera:
         with self._lock:
             self._frame = frame
             self.last_frame_time = time.time()
-        if self._was_ok is not True:
+        if self.state != "connected":
             self.log.info(f"Camera {self.source}: picture OK")
-            self._was_ok = True
+            self.state = "connected"
 
     #===========================================================
 
@@ -380,10 +382,21 @@ class Camera:
                 else:
                     self._run_usb()
             except Exception as e:
-                if self._was_ok is not False:
-                    self.log.warning(f"Camera {self.source}: {err(e)}. Retrying every 3 s.")
-                    self._was_ok = False
-            time.sleep(3)
+                if not self._running:
+                    break
+                if self.last_frame_time == 0:            # never worked: one try only, then give up
+                    self.log.warning(f"Camera {self.source}: cannot connect: {err(e)}")
+                    self.state = "failed"
+                    self._running = False
+                    break
+                if self.state != "reconnecting":         # it worked before and dropped: retry slowly
+                    self.log.warning(f"Camera {self.source}: lost ({err(e)}). "
+                                     f"Retrying every {CAMERA_RETRY:.0f} s.")
+                    self.state = "reconnecting"
+            for _ in range(int(CAMERA_RETRY * 10)):     # wait, but stop at once on Disconnect
+                if not self._running:
+                    break
+                time.sleep(0.1)
 
     #===========================================================
 
@@ -745,6 +758,14 @@ class TvacMonitor(QtWidgets.QMainWindow):
         g.addWidget(self.btn_gl, 0, 1)
         g.addWidget(self.lbl_dp, 1, 0)
         g.addWidget(self.btn_dp, 1, 1)
+
+        self.lbl_cam, self.btn_cam = None, None
+        if CAMERA_SOURCE is not None:
+            self.lbl_cam = QtWidgets.QLabel()
+            self.btn_cam = button("Connect", "#1565c0", 30)
+            self.btn_cam.clicked.connect(self.toggle_camera)
+            g.addWidget(self.lbl_cam, 2, 0)
+            g.addWidget(self.btn_cam, 2, 1)
         g.setColumnStretch(0, 1)
         return box
 
@@ -910,8 +931,6 @@ class TvacMonitor(QtWidgets.QMainWindow):
             self.cam_view.setText("OpenCV not installed\npip install opencv-python")
             self.btn_snap.setEnabled(False)
             return
-        self.camera = Camera(CAMERA_SOURCE)
-        self.camera.start()
         self.cam_timer = QtCore.QTimer()
         self.cam_timer.timeout.connect(self.update_camera)
         self.cam_timer.start(int(1000 / CAMERA_FPS))
@@ -942,10 +961,18 @@ class TvacMonitor(QtWidgets.QMainWindow):
     #===========================================================
 
     def update_camera(self):
+        if self.camera is None:
+            self.cam_view.setText("Camera not connected\n\nPress Connect next to Camera")
+            self.btn_snap.setEnabled(False)
+            return
         frame = self.camera.latest()
         if frame is None or self.camera.age() > 3:
-            self.cam_view.setText(f"No picture from the camera\n{CAMERA_SOURCE}\n(retrying every 3 s)")
+            waiting = {"connecting": "Connecting ...",
+                       "reconnecting": f"Camera lost, retrying every {CAMERA_RETRY:.0f} s ..."}
+            self.cam_view.setText(f"{waiting.get(self.camera.state, 'No picture')}\n{CAMERA_SOURCE}")
+            self.btn_snap.setEnabled(False)
             return
+        self.btn_snap.setEnabled(True)
 
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         h, w, _ = rgb.shape
@@ -1065,6 +1092,19 @@ class TvacMonitor(QtWidgets.QMainWindow):
 
     #===========================================================
 
+    def toggle_camera(self):
+        if self.camera:
+            self.camera.stop()
+            self.camera = None
+            ev.info("Camera disconnected")
+        else:
+            ev.info(f"Connecting to camera {CAMERA_SOURCE} ...")
+            self.camera = Camera(CAMERA_SOURCE)
+            self.camera.start()
+        self.update_connection_widgets()
+
+    #===========================================================
+
     def poll_connections(self):
         """Picks up finished connects (5x a second) and refreshes the Connections box."""
         if "gl" in self._pending:
@@ -1079,6 +1119,9 @@ class TvacMonitor(QtWidgets.QMainWindow):
             self.rigol_cmd = {ch: False for ch in RIGOL_CHANNELS}
             if self.dp:
                 ev.info("Rigol connected. All outputs OFF.")
+
+        if self.camera and self.camera.state == "failed":   # the one connect try did not work
+            self.camera = None
 
         self.update_connection_widgets()
         self.drain_log()
@@ -1100,6 +1143,16 @@ class TvacMonitor(QtWidgets.QMainWindow):
         for btn, device, key in ((self.btn_gl, self.gl, "gl"), (self.btn_dp, self.dp, "dp")):
             btn.setText("Disconnect" if device else "Connect")
             btn.setEnabled(key not in self._connecting)
+
+        if self.lbl_cam is not None:
+            state = self.camera.state if self.camera else None
+            dot, text = {"connecting":   ("#fb8c00", "connecting ..."),
+                         "connected":    ("#2e7d32", "connected"),
+                         "reconnecting": ("#fb8c00", f"lost, retrying every {CAMERA_RETRY:.0f} s")
+                         }.get(state, ("#9e9e9e", "not connected"))
+            self.lbl_cam.setText(f"<span style='color:{dot}; font-size:14pt'>&#9679;</span> <b>Camera</b>  {text}")
+            self.btn_cam.setText("Disconnect" if self.camera else "Connect")
+            self.btn_cam.setEnabled(state != "connecting" and cv2 is not None)
 
     #===========================================================
     #   RIGOL
