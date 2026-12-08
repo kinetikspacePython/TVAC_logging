@@ -36,13 +36,13 @@ heater_channels = [1]             # channels that power heaters: switched OFF on
                                   # (all channels in 'channels' get ON/OFF buttons in the window)
 
 [rigol.channel_settings.1]
-voltage = 24.0
+voltage = 7.48
 ovp = 25.0
-current = 0.4
-ocp = 0.5
+current = 0.5
+ocp = 0.4
 
 [rigol.channel_settings.2]
-voltage = 24.0
+voltage = 24
 ovp = 25.0
 current = 0.4
 ocp = 0.5
@@ -65,5 +65,6 @@ panel_width = 320                 # width of the camera panel in pixels
 snapshot_dir = "snapshots"        # relative to this file's folder
 
 [logging]
-data_dir = "."                    # where Start log saves its files; "." = the folder of this settings file
-period_s = 1.0                    # seconds between logged rows
+data_dir = "."                    # where Start log saves its database; "." = the folder of this settings file
+period_s = 5.0                    # seconds between samples: 1.0 = once a second, 0.5 = twice, 10 = every 10 s
+                                  # (or write rate_hz = 2 instead). Faster than [graphtec] period_s just repeats values.

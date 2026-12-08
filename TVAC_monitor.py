@@ -19,16 +19,16 @@ How this file is organised (top to bottom):
     4. Logging                 console + event log in the window
     5. Alarm                   the beeping
     6. Camera                  USB camera or network stream
-    7. Data log                CSV file + events file
+    7. Data log                SQLite database: samples + events + test info
     8. Small widgets           tiles and buttons
     9. Main window             layout, connections, safety, buttons, update every second
    10. Start                   build the window and run
 """
 import os
 import sys
-import csv
 import time
 import queue
+import sqlite3
 import tomllib
 import threading
 import subprocess
@@ -223,8 +223,10 @@ CAMERA_WIDTH    = _cam.get("panel_width", 320)
 SNAPSHOT_DIR    = folder(_cam.get("snapshot_dir", "snapshots"))
 
 # Data log
-DATA_DIR        = folder(cfg.get("logging", {}).get("data_dir", "."))
-LOG_PERIOD      = cfg.get("logging", {}).get("period_s", 1.0)
+_logcfg         = cfg.get("logging", {})
+DATA_DIR        = folder(_logcfg.get("data_dir", "."))
+LOG_PERIOD      = 1.0 / _logcfg["rate_hz"] if "rate_hz" in _logcfg else _logcfg.get("period_s", 1.0)
+LOG_PERIOD      = max(LOG_PERIOD, 0.05)                 # at most 20 samples per second
 
 
 #===========================================================
@@ -446,10 +448,15 @@ class Camera:
 
 #===========================================================
 #   7. DATA LOG
-#   Start log -> two files in DATA_DIR:
-#     tvac_<date>_<time>_data.csv    one row per LOG_PERIOD
-#     tvac_<date>_<time>_events.log  every event and warning
-#   Both are written to disk at once (safe if the PC crashes).
+#   Start log -> one SQLite database in DATA_DIR:
+#       tvac_<date>_<time>.db
+#   with three tables:
+#       samples   one row every LOG_PERIOD (temperatures, PSU, failsafe)
+#       events    every event and warning (ON/OFF, trips, ...)
+#       info      test details: settings file, driver versions, limits
+#   Every row is saved at once (safe if the PC crashes).
+#   Open it with plot_log.py, DB Browser for SQLite, Excel
+#   (via plot_log.py --csv) or pandas.read_sql.
 #===========================================================
 
 class DataLog:
@@ -458,77 +465,121 @@ class DataLog:
         self.active = False
         self.rows = 0
         self.start_time = None
-        self.data_path = None
-        self._file = None
-        self._writer = None
+        self.path = None
+        self._db = None
+        self._lock = threading.Lock()                # events arrive from several threads
         self._handler = None
-        self._last_row = 0.0
+        self._columns = []
 
     #===========================================================
 
     def start(self):
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        stamp = time.strftime("%Y%m%d_%H%M%S")
-        self.data_path = DATA_DIR / f"tvac_{stamp}_data.csv"
-        events_path = DATA_DIR / f"tvac_{stamp}_events.log"
+        self.path = DATA_DIR / f"tvac_{time.strftime('%Y%m%d_%H%M%S')}.db"
+        self._db = sqlite3.connect(self.path, check_same_thread=False)
+        self._db.execute("PRAGMA journal_mode=WAL")  # fast, and safe if the PC crashes
 
-        # data file + header
-        self._file = open(self.data_path, "w", newline="", encoding="utf-8")
-        self._writer = csv.writer(self._file)
-        header = ["time", "elapsed_s"] + [f"CH{ch}_degC" for ch in TC_CHANNELS]
+        # samples: one column per value
+        cols = [("time_unix", "REAL"), ("time", "TEXT"), ("elapsed_s", "REAL")]
+        cols += [(f"ch{ch}_degC", "REAL") for ch in TC_CHANNELS]
         for ch in RIGOL_CHANNELS:
-            header += [f"PSU{ch}_on", f"PSU{ch}_V", f"PSU{ch}_A", f"PSU{ch}_W"]
-        header += ["Tmax_degC", "limit_degC", "failsafe_tripped"]
-        self._writer.writerow(header)
-        self._file.flush()
+            cols += [(f"psu{ch}_on", "INTEGER"), (f"psu{ch}_V", "REAL"), (f"psu{ch}_A", "REAL"), (f"psu{ch}_W", "REAL")]
+        cols += [("tmax_degC", "REAL"), ("limit_degC", "REAL"), ("failsafe_tripped", "INTEGER")]
+        self._columns = [c for c, _ in cols]
+        self._db.execute(f"CREATE TABLE samples ({', '.join(f'{c} {t}' for c, t in cols)})")
+        self._db.execute("CREATE TABLE events (time_unix REAL, time TEXT, level TEXT, source TEXT, message TEXT)")
+        self._db.execute("CREATE TABLE info (key TEXT PRIMARY KEY, value TEXT)")
 
-        # events file: same messages as the event log in the window
-        self._handler = log.FileHandler(events_path, encoding="utf-8")
-        self._handler.addFilter(is_event)
-        self._handler.setFormatter(log.Formatter("{asctime}.{msecs:03.0f}  [{levelname}] [{name}] {message}",
-                                                 style="{", datefmt="%Y-%m-%d %H:%M:%S"))
+        # info: everything needed to understand this test later
+        info = {
+            "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "settings_file": str(SETTINGS_FILE.resolve()),
+            "settings_toml": SETTINGS_FILE.read_text(encoding="utf-8"),
+            "gl840_driver": DRIVER_VERSIONS["graphtec"],
+            "rigol_driver": DRIVER_VERSIONS["rigol"],
+            "thermocouple_channels": ", ".join(map(str, TC_CHANNELS)),
+            "psu_channels": ", ".join(map(str, RIGOL_CHANNELS)),
+            "heater_channels": ", ".join(map(str, HEATER_CHANNELS)),
+            "trip_limit_degC": str(T_MAX),
+            "log_period_s": str(LOG_PERIOD),
+        }
+        self._db.executemany("INSERT INTO info VALUES (?, ?)", info.items())
+        self._db.commit()
+
+        # events: same messages as the event log panel
+        self._handler = _DbEventHandler(self)
         rootLogger.addHandler(self._handler)
 
         self.active, self.rows, self.start_time = True, 0, time.time()
-        ev.info(f"Logging started: {self.data_path.name} and {events_path.name} in {DATA_DIR}")
-        ev.info(f"Settings {SETTINGS_FILE.resolve()}; GL840 driver {DRIVER_VERSIONS['graphtec']}; "
-                f"Rigol driver {DRIVER_VERSIONS['rigol']}")
+        ev.info(f"Logging started: {self.path.name} in {DATA_DIR}, one sample every {LOG_PERIOD:g} s")
+        if LOG_PERIOD < GRAPHTEC_PERIOD:
+            ev.warning(f"Log period {LOG_PERIOD:g} s is shorter than the GL840 read period {GRAPHTEC_PERIOD:g} s: "
+                       f"temperatures will repeat between reads.")
+
+    #===========================================================
+
+    @staticmethod
+    def _time_text(t):
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)) + f".{int((t % 1) * 1000):03d}"
 
     #===========================================================
 
     def write(self, now, state, psu, t_max, tripped):
-        """Called every second. psu = {ch: (on, V, A)}. Writes a row every LOG_PERIOD."""
-        if not self.active or now - self._last_row < LOG_PERIOD - 0.05:
+        """One sample. psu = {ch: (on, V, A)}. None / NaN are stored as NULL."""
+        if not self.active:
             return
-        self._last_row = now
 
-        def num(x, fmt="{:.3f}"):
-            return "" if x is None or x != x else fmt.format(x)       # x != x is True only for NaN
+        def val(x):
+            return None if x is None or x != x else x               # x != x is True only for NaN
 
-        ms = int((now % 1) * 1000)
-        row = [time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)) + f".{ms:03d}",
-               f"{now - self.start_time:.1f}"]
-        row += [num(state.get(ch)) for ch in TC_CHANNELS]
+        row = [now, self._time_text(now), round(now - self.start_time, 3)]
+        row += [val(state.get(ch)) for ch in TC_CHANNELS]
         for ch in RIGOL_CHANNELS:
             on, v, a = psu[ch]
-            watts = None if v is None or a is None else v * a
-            row += [int(on), num(v), num(a), num(watts)]
-        row += [num(t_max), num(T_MAX, "{:.1f}"), int(tripped)]
+            v, a = val(v), val(a)
+            row += [int(on), v, a, None if v is None or a is None else v * a]
+        row += [val(t_max), T_MAX, int(tripped)]
 
-        self._writer.writerow(row)
-        self._file.flush()
+        with self._lock:
+            self._db.execute(f"INSERT INTO samples VALUES ({', '.join('?' * len(row))})", row)
+            self._db.commit()
         self.rows += 1
+
+    #===========================================================
+
+    def add_event(self, record):
+        if not self.active:
+            return
+        with self._lock:
+            self._db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+                             (record.created, self._time_text(record.created), record.levelname,
+                              record.name, record.getMessage()))
+            self._db.commit()
 
     #===========================================================
 
     def stop(self):
         if not self.active:
             return
-        ev.info(f"Logging stopped: {self.rows} rows in {self.data_path.name}")
+        ev.info(f"Logging stopped: {self.rows} samples in {self.path.name}")
         self.active = False
         rootLogger.removeHandler(self._handler)
-        self._handler.close()
-        self._file.close()
+        with self._lock:
+            self._db.close()
+
+
+#===========================================================
+
+class _DbEventHandler(log.Handler):
+    """Sends events and warnings into the events table while logging."""
+
+    def __init__(self, datalog):
+        super().__init__()
+        self.datalog = datalog
+
+    def emit(self, record):
+        if is_event(record):
+            self.datalog.add_event(record)
 
 
 #===========================================================
@@ -653,6 +704,8 @@ class TvacMonitor(QtWidgets.QMainWindow):
         self.conn_timer = QtCore.QTimer()
         self.conn_timer.timeout.connect(self.poll_connections)
         self.conn_timer.start(200)
+        self.log_timer = QtCore.QTimer()                     # data log: own rate from settings.toml
+        self.log_timer.timeout.connect(self.log_sample)
 
     #===========================================================
     #   LAYOUT
@@ -1330,13 +1383,35 @@ class TvacMonitor(QtWidgets.QMainWindow):
 
     def toggle_log(self):
         if self.datalog.active:
+            self.log_timer.stop()
             self.datalog.stop()
         else:
             try:
                 self.datalog.start()
-            except OSError as e:
+                self.log_sample()                            # first sample right away
+                self.log_timer.start(int(LOG_PERIOD * 1000))
+            except (OSError, sqlite3.Error) as e:
                 ev.error(f"Cannot start logging in {DATA_DIR}: {err(e)}")
         self.update_log_widgets()
+
+    #===========================================================
+
+    def log_sample(self):
+        """Every LOG_PERIOD: stores the newest values (already measured by the drivers, no extra traffic)."""
+        if self.gl:
+            state, t_max = self.gl.get_state(), self.gl.max_temperature()
+        else:
+            state, t_max = {ch: None for ch in TC_CHANNELS}, None
+        psu = {}
+        for ch in RIGOL_CHANNELS:
+            v, a, _ = self.rigol_measure(ch) if self.dp else (None, None, None)
+            psu[ch] = (self.rigol_cmd[ch], v, a)
+        try:
+            self.datalog.write(time.time(), state, psu, t_max, self.tripped)
+        except sqlite3.Error as e:
+            self.log_timer.stop()
+            self.datalog.active = False
+            ev.error(f"Data log stopped, cannot write: {err(e)}")
 
     #===========================================================
     #   EVERY SECOND
@@ -1364,13 +1439,12 @@ class TvacMonitor(QtWidgets.QMainWindow):
         if self.dp:
             self.dp.print_state(channel_id_list=RIGOL_CHANNELS)   # stored values only, no Rigol command
 
-        # 4. data log
+        # 4. PSU values for the window (the data log has its own timer)
         psu, self.psu_real = {}, {}
         for ch in RIGOL_CHANNELS:
             v, a, real = self.rigol_measure(ch) if self.dp else (None, None, None)
             psu[ch] = (self.rigol_cmd[ch], v, a)
             self.psu_real[ch] = real
-        self.datalog.write(now, state, psu, t_max, self.tripped)
 
         # 5. window
         self.update_plots(now, state, psu)
@@ -1516,12 +1590,14 @@ class TvacMonitor(QtWidgets.QMainWindow):
             secs = int(time.time() - d.start_time)
             self.btn_log.setText("Stop log")
             self.btn_log.setStyleSheet(self.btn_log.styleSheet().replace("#2e7d32", "#c62828"))
-            self.lbl_log.setText(f"<span style='color:#c62828'>&#9679; REC</span>  {d.data_path.name}   "
-                                 f"{secs // 3600:02d}:{secs % 3600 // 60:02d}:{secs % 60:02d}   {d.rows} rows")
+            self.lbl_log.setText(f"<span style='color:#c62828'>&#9679; REC</span>  {d.path.name}   "
+                                 f"{secs // 3600:02d}:{secs % 3600 // 60:02d}:{secs % 60:02d}   "
+                                 f"{d.rows} samples, every {LOG_PERIOD:g} s")
         else:
             self.btn_log.setText("Start log")
             self.btn_log.setStyleSheet(self.btn_log.styleSheet().replace("#c62828", "#2e7d32"))
-            self.lbl_log.setText("Not logging" if d.data_path is None else f"Last: {d.data_path.name}")
+            self.lbl_log.setText(f"Not logging (every {LOG_PERIOD:g} s when started)" if d.path is None
+                                 else f"Last: {d.path.name}")
 
     #===========================================================
 
@@ -1557,6 +1633,7 @@ class TvacMonitor(QtWidgets.QMainWindow):
 
     def shutdown(self):
         """Runs after the window closed: log closed, outputs OFF, threads stopped."""
+        self.log_timer.stop()
         self.datalog.stop()
         if self.dp:
             for ch in RIGOL_CHANNELS:
