@@ -47,7 +47,10 @@ from tvac.rigol import RigolInterface
 from tvac.failsafe import Failsafe
 from tvac.camera import Camera, cv2
 from tvac.datalog import DataLog
-from tvac.widgets import Tile, button, Alarm, PALETTE, PSU_COLORS, VIEW_SPANS
+from tvac.widgets import Tile, button, NumberBox, Alarm, PALETTE, PSU_COLORS, VIEW_SPANS
+
+
+UNITS = {"s": 1, "min": 60, "h": 3600}                       # units of the °C/h window
 
 
 class TvacMonitor(QtWidgets.QMainWindow):
@@ -207,22 +210,27 @@ class TvacMonitor(QtWidgets.QMainWindow):
         box = QtWidgets.QGroupBox("Thermocouples")
         lay = QtWidgets.QVBoxLayout(box)
 
-        self.btn_channels = button("Channels ...", "#455a64", 28)
+        self.btn_channels = button("Select channels", "#455a64", 28)
         self.btn_channels.clicked.connect(self.choose_channels)
 
-        # °C/h window: only changes what the tiles show, so it can be changed at any time (also during a test)
-        self.spin_rate = QtWidgets.QSpinBox()
-        self.spin_rate.setRange(2, MAX_RATE_WINDOW)
-        self.spin_rate.setSuffix(" s")
-        self.spin_rate.setValue(int(RATE_WINDOW))
-        self.spin_rate.setKeyboardTracking(False)            # typing "60" applies 60, not 6 first
-        self.spin_rate.setToolTip("°C/h on the tiles = trend of the readings in this many seconds.\n"
-                                  "Longer = calmer, shorter = reacts faster. Display only, can be changed any time.")
-        self.spin_rate.valueChanged.connect(self.set_rate_window)
+        # °C/h window: number + unit. Only changes what the tiles show, so it can be changed any time.
+        value, unit = self.split_duration(RATE_WINDOW)
+        self.rate_value = NumberBox(value, 0.1, 999, decimals=1)
+        self.rate_value.setFixedWidth(60)
+        self.rate_unit = QtWidgets.QComboBox()
+        self.rate_unit.addItems(list(UNITS))
+        self.rate_unit.setCurrentText(unit)
+        tip = ("°C/h on the tiles = trend of the readings in this time (2 s to 24 h).\n"
+               "Longer = calmer, shorter = reacts faster. Display only: can be changed during a test.")
+        for w in (self.rate_value, self.rate_unit):
+            w.setToolTip(tip)
+        self.rate_value.valueChanged.connect(lambda _: self.set_rate_window())
+        self.rate_unit.currentTextChanged.connect(lambda _: self.set_rate_window())
 
         top = QtWidgets.QHBoxLayout()
-        top.addWidget(QtWidgets.QLabel("°C/h over"))
-        top.addWidget(self.spin_rate)
+        top.addWidget(QtWidgets.QLabel("°C/h over the last"))
+        top.addWidget(self.rate_value)
+        top.addWidget(self.rate_unit)
         top.addStretch(1)
         top.addWidget(self.btn_channels)
         lay.addLayout(top)
@@ -257,11 +265,11 @@ class TvacMonitor(QtWidgets.QMainWindow):
     #===========================================================
 
     def _build_psu_box(self):
-        """All three outputs: a tile with ON / OFF each, Settings ... for V / I / OVP / OCP / failsafe, ALL OFF."""
+        """All three outputs: a tile with ON / OFF each, Edit outputs for V / I / OVP / OCP / failsafe, ALL OFF."""
         box = QtWidgets.QGroupBox("Power supply (Rigol DP832)")
         lay = QtWidgets.QVBoxLayout(box)
 
-        self.btn_psu_settings = button("Settings ...", "#455a64", 28)
+        self.btn_psu_settings = button("Edit outputs", "#455a64", 28)
         self.btn_psu_settings.clicked.connect(self.edit_psu_settings)
         top = QtWidgets.QHBoxLayout()
         top.addStretch(1)
@@ -318,12 +326,7 @@ class TvacMonitor(QtWidgets.QMainWindow):
         # trip limit: typing changes nothing until Set is pressed and confirmed
         row = QtWidgets.QHBoxLayout()
         row.addWidget(QtWidgets.QLabel("Trip limit"))
-        self.spin_limit = QtWidgets.QDoubleSpinBox()
-        self.spin_limit.setRange(-50, 300)
-        self.spin_limit.setDecimals(1)
-        self.spin_limit.setSingleStep(1)
-        self.spin_limit.setSuffix(" °C")
-        self.spin_limit.setValue(self.failsafe.limit)
+        self.spin_limit = NumberBox(self.failsafe.limit, -50, 300, decimals=1, suffix=" °C")
         self.spin_limit.valueChanged.connect(lambda _: self.update_limit_widgets())
         row.addWidget(self.spin_limit, stretch=1)
         self.btn_set_limit = button("Set", "#1565c0", 28)
@@ -696,13 +699,13 @@ class TvacMonitor(QtWidgets.QMainWindow):
     #===========================================================
 
     def choose_channels(self):
-        """Channels... pressed: pick logger channels CH1..CH20 (only while no test runs)."""
+        """Select channels pressed: pick logger channels CH1..CH20 (only while no test runs)."""
         if self.datalog.active:
             QtWidgets.QMessageBox.information(self, "Channels", "Stop the test before changing channels.")
             return
 
         dlg = QtWidgets.QDialog(self)
-        dlg.setWindowTitle("Thermocouple channels")
+        dlg.setWindowTitle("Select thermocouple channels")
         lay = QtWidgets.QVBoxLayout(dlg)
         lay.addWidget(QtWidgets.QLabel("Channels to read, show, log and watch with the failsafe:"))
 
@@ -766,7 +769,7 @@ class TvacMonitor(QtWidgets.QMainWindow):
     #===========================================================
 
     def edit_psu_settings(self):
-        """Settings ... pressed: V / I / OVP / OCP and failsafe per channel. Applied only after OK + Yes."""
+        """Edit outputs pressed: V / I / OVP / OCP and failsafe per channel. Applied only after OK + Yes."""
         if self.datalog.active:
             QtWidgets.QMessageBox.information(self, "Power supply", "Stop the test before changing the power supply.")
             return
@@ -776,19 +779,16 @@ class TvacMonitor(QtWidgets.QMainWindow):
             return
 
         dlg = QtWidgets.QDialog(self)
-        dlg.setWindowTitle("Power supply settings")
+        dlg.setWindowTitle("Edit power supply outputs")
         lay = QtWidgets.QVBoxLayout(dlg)
         grid = QtWidgets.QGridLayout()
         for col, text in enumerate(["", "Failsafe", "Voltage [V]", "Current [A]", "OVP [V]", "OCP [A]"]):
             grid.addWidget(QtWidgets.QLabel(f"<b>{text}</b>"), 0, col)
 
         def spin(value, top, decimals):
-            sp = QtWidgets.QDoubleSpinBox()
-            sp.setRange(0, top)
-            sp.setDecimals(decimals)
-            sp.setSingleStep(10 ** -min(decimals, 1))
-            sp.setValue(value)
-            return sp
+            box = NumberBox(value, 0, top, decimals)
+            box.setMinimumWidth(80)
+            return box
 
         rows = {}
         for r, ch in enumerate(RIGOL_CHANNELS, start=1):
@@ -882,11 +882,32 @@ class TvacMonitor(QtWidgets.QMainWindow):
 
     #===========================================================
 
-    def set_rate_window(self, seconds):
-        """'°C/h over' changed: tiles use the new window at once (readings of the last hour are kept)."""
+    def set_rate_window(self):
+        """'°C/h over the last' changed: tiles use the new window at once (24 h of readings are kept)."""
+        seconds = self.rate_value.value() * UNITS[self.rate_unit.currentText()]
+        seconds = min(max(seconds, 2), MAX_RATE_WINDOW)
+        if seconds == self.gl.rate_window:
+            return
         self.gl.rate_window = seconds
-        ev.info(f"°C/h now over the last {seconds} s")
+        ev.info(f"°C/h now over the last {self.duration_text(seconds)}")
         self.update_tiles(*self.tile_inputs)
+
+    #===========================================================
+
+    @staticmethod
+    def split_duration(seconds):
+        """3600 -> (1, 'h'), 300 -> (5, 'min'), 10 -> (10, 's'): the unit that reads best."""
+        for unit in ("h", "min"):
+            if seconds >= UNITS[unit] and seconds % (UNITS[unit] / 10) == 0:
+                return seconds / UNITS[unit], unit
+        return seconds, "s"
+
+    #===========================================================
+
+    @classmethod
+    def duration_text(cls, seconds):
+        value, unit = cls.split_duration(round(seconds) if seconds >= 10 else round(seconds, 1))
+        return f"{value:g} {unit}"
 
     #===========================================================
 
@@ -1067,8 +1088,10 @@ class TvacMonitor(QtWidgets.QMainWindow):
         value is still shown (and it still turns red above the limit: the failsafe watches it anyway)."""
         tile = self.tc_tiles[ch]
         shown = self.tc_shown[ch]
-        rate = self.last_rates.get(ch)
-        trend = f"{rate:+.1f} °C/h" if rate is not None else "- °C/h"
+        rate, span = self.last_rates.get(ch, (None, 0))
+        trend = f"{round(rate, 1) + 0.0:+.1f} °C/h" if rate is not None else "- °C/h"   # + 0.0: no "-0.0"
+        if rate is not None and span < 0.9 * self.gl.rate_window:          # window not full yet
+            trend += f" (last {self.duration_text(span)})"
         hidden = "hidden from plot (click to show)"
         if v is None:
             tile.set("---", "off", "no reading" if shown else hidden)

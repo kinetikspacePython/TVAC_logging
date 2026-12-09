@@ -11,13 +11,14 @@ it already has, so nothing here talks to the logger directly.
 """
 import time
 import threading
-from collections import deque
+
+import numpy as np
 
 from .settings import (GraphtecGL840, GRAPHTEC_IP, GRAPHTEC_PORT, GRAPHTEC_PERIOD, TC_CHANNELS, RATE_WINDOW,
                        ev, err)
 
 
-MAX_RATE_WINDOW = 3600                           # s, readings kept for the °C/h (longest window you can pick)
+MAX_RATE_WINDOW = 24 * 3600                      # s, readings kept for the °C/h (longest window you can pick)
 
 
 class GraphtecInterface:
@@ -27,7 +28,7 @@ class GraphtecInterface:
         self.connecting = False
         self.connected_at = None                 # time Connect succeeded
         self._result = None                      # set by the background connect: driver, or False
-        self.history = deque()                   # (reading time, {ch: °C}) of the last hour, for the °C/h
+        self.clear_history()                     # readings of the last 24 h, for the °C/h
         self.rate_window = RATE_WINDOW           # s, can be changed in the window at any time
 
     #===========================================================
@@ -75,7 +76,7 @@ class GraphtecInterface:
         self.driver = result or None
         if self.driver:
             self.connected_at = time.time()
-            self.history.clear()
+            self.clear_history()
             ev.info("GL840 connected")
         return True
 
@@ -83,7 +84,7 @@ class GraphtecInterface:
 
     def disconnect(self):
         driver, self.driver = self.driver, None
-        self.history.clear()
+        self.clear_history()
         if driver:
             threading.Thread(target=driver.stop_loop, daemon=True).start()
             ev.info("GL840 disconnected")
@@ -115,31 +116,51 @@ class GraphtecInterface:
     #===========================================================
 
     def _remember(self, t_read, state):
-        """Keeps each new reading once (readings() is called many times per reading)."""
-        if self.history and abs(self.history[-1][0] - t_read) < 0.05:
+        """Keeps each new reading once (readings() is called many times per reading), at most 2 per second."""
+        if self._n and t_read - self._t[self._n - 1] < 0.5:
             return
-        self.history.append((t_read, dict(state)))
-        while self.history[0][0] < t_read - MAX_RATE_WINDOW:
-            self.history.popleft()
+        if self._n == len(self._t):              # buffer full: drop what is older than the longest window
+            keep = self._t[:self._n] >= t_read - MAX_RATE_WINDOW
+            k = int(keep.sum())
+            if k > len(self._t) // 2:            # still more than half full: make it bigger
+                self._t = np.resize(self._t, 2 * len(self._t))
+                self._v = np.resize(self._v, (2 * len(self._v), 20))
+            self._t[:k], self._v[:k] = self._t[:self._n][keep], self._v[:self._n][keep]
+            self._n = k
+        self._t[self._n] = t_read
+        self._v[self._n] = [np.nan if state.get(ch) is None else state[ch] for ch in range(1, 21)]
+        self._n += 1
+
+    #===========================================================
+
+    def clear_history(self):
+        self._t = np.zeros(4096)                 # reading times
+        self._v = np.full((4096, 20), np.nan)    # °C of CH1..CH20 (NaN = no reading)
+        self._n = 0
 
     #===========================================================
 
     def rates(self):
-        """{channel: °C/h or None}: slope of a straight line through the readings of the last rate_window s
-        (a least-squares fit, so every reading in the window counts, not only the first and the last)."""
-        result = {}
-        newest = self.history[-1][0] if self.history else 0
-        window = self.rate_window
+        """{channel: (°C/h or None, seconds of readings used)}: slope of a straight line through the readings
+        of the last rate_window s (least squares, so every reading in the window counts).
+        Just after connecting there is less than the window: then the readings that exist are used."""
+        result = {ch: (None, 0) for ch in TC_CHANNELS}
+        if self._n < 3:
+            return result
+        t_all = self._t[:self._n]
+        first = np.searchsorted(t_all, t_all[-1] - self.rate_window)
+        t = t_all[first:] - t_all[-1]                # relative times: better numbers
         for ch in TC_CHANNELS:
-            pts = [(t, s[ch]) for t, s in self.history if t >= newest - window and s.get(ch) is not None]
-            if len(pts) < 3 or pts[-1][0] - pts[0][0] < window / 2:
-                result[ch] = None                # not enough readings yet
+            v = self._v[first:self._n, ch - 1]
+            ok = ~np.isnan(v)
+            if ok.sum() < 3:
                 continue
-            t_mean = sum(t for t, _ in pts) / len(pts)
-            v_mean = sum(v for _, v in pts) / len(pts)
-            num = sum((t - t_mean) * (v - v_mean) for t, v in pts)
-            den = sum((t - t_mean) ** 2 for t, _ in pts)
-            result[ch] = num / den * 3600 if den > 0 else None
+            tt, vv = t[ok], v[ok]
+            span = tt[-1] - tt[0]
+            if span < 2:
+                continue
+            dt = tt - tt.mean()
+            result[ch] = (float((dt * (vv - vv.mean())).sum() / (dt * dt).sum() * 3600), span)
         return result
 
     #===========================================================

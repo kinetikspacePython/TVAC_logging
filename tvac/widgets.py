@@ -109,6 +109,28 @@ def button(text, color, height=36):
 
 
 #===========================================================
+#   NUMBER BOX
+#===========================================================
+
+class NumberBox(QtWidgets.QDoubleSpinBox):
+    """A plain number field: no up/down arrows, the mouse wheel does nothing, the value is
+    taken when you press Enter or leave the field (typing "23" never applies 2 first)."""
+
+    def __init__(self, value, low, high, decimals=1, suffix=""):
+        super().__init__()
+        self.setButtonSymbols(QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.setKeyboardTracking(False)
+        self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
+        self.setRange(low, high)
+        self.setDecimals(decimals)
+        self.setSuffix(suffix)
+        self.setValue(value)
+
+    def wheelEvent(self, event):
+        event.ignore()                           # scrolling the panel never changes a value
+
+
+#===========================================================
 #   ALARM
 #   Beeps every second while active, until silenced.
 #===========================================================

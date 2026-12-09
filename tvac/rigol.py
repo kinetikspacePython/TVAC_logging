@@ -101,7 +101,7 @@ class RigolInterface:
                  if k in expected and abs(now[k] - expected[k]) > 0.001]
         if diffs:
             ev.warning(f"Rigol CH{ch} is set differently from settings.toml: {', '.join(diffs)}. "
-                       f"Using what the Rigol has; Settings ... changes it.")
+                       f"Using what the Rigol has; Edit outputs changes it.")
 
     #===========================================================
 

@@ -167,11 +167,11 @@ def folder(value):
     return p if p.is_absolute() else BASE_DIR / p
 
 
-# GL840 data logger (channels = start value; the window's Channels... button can change them)
+# GL840 data logger (channels = start value; the window's Select channels button can change them)
 GRAPHTEC_IP     = cfg["graphtec"]["ip"]
 GRAPHTEC_PORT   = cfg["graphtec"].get("port", 8023)
 GRAPHTEC_PERIOD = cfg["graphtec"].get("period_s", 1.0)
-TC_CHANNELS     = list(cfg["graphtec"]["channels"])      # one list object, changed in place by Channels...
+TC_CHANNELS     = list(cfg["graphtec"]["channels"])      # one list object, changed in place by Select channels
 RATE_WINDOW     = cfg["graphtec"].get("rate_window_s", 10.0)  # s of readings used for the °C/h on the tiles
 LOGGER_CHANNELS = range(1, 21)                           # the GL840 has CH1 .. CH20
 
