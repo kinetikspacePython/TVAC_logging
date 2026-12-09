@@ -2,7 +2,7 @@
 TVAC monitor
 ============
 Reads thermocouples from a Graphtec GL840, controls a Rigol DP832 power supply,
-switches the heaters off when it gets too hot (failsafe), beeps, logs data and
+switches the failsafe channels off when it gets too hot, beeps, logs data and
 shows a camera picture.
 
 Start it with:
@@ -10,690 +10,70 @@ Start it with:
     py tvac_monitor.py other_settings.toml    # uses another settings file
 
 Everything you may want to change (IPs, channels, limits, camera, driver folders)
-is in settings.toml, not in this file.
+is in settings.toml, not in the code.
+
+This file is only the window. The work is done in the tvac folder:
+    tvac/settings.py   settings.toml, driver repos, constants, logging
+    tvac/graphtec.py   GL840: connect, channels, readings
+    tvac/rigol.py      Rigol: connect, one command at a time, ON/OFF, PSU settings
+    tvac/failsafe.py   all safety rules (trip, re-arm, heater lock)
+    tvac/camera.py     USB camera or camera_server.py stream
+    tvac/datalog.py    SQLite test log
+    tvac/widgets.py    tiles, buttons, colours, alarm sound
 
 How this file is organised (top to bottom):
-    1. Settings file           read settings.toml
-    2. Driver repos            find gl840.py / rigol_dp832.py, check their git version
-    3. Settings values         turn settings.toml into simple constants
-    4. Logging                 console + event log in the window
-    5. Alarm                   the beeping
-    6. Camera                  USB camera or network stream
-    7. Data log                SQLite database: samples + events + test info
-    8. Small widgets           tiles and buttons
-    9. Main window             layout, connections, safety, buttons, update every second
-   10. Start                   build the window and run
+    Layout          build the window
+    Camera          show the picture, snapshots
+    Connections     Connect / Disconnect buttons
+    Safety          heaters on/off, failsafe check
+    Buttons         operator actions and dialogs
+    Every second    tick(): read, failsafe, update the window
+    Closing         confirm, switch everything off
 """
-import os
-import sys
 import time
 import queue
 import sqlite3
-import tomllib
-import threading
-import subprocess
 import logging as log
-from pathlib import Path
 
 import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
+from tvac.settings import (SETTINGS_FILE, DRIVER_VERSIONS, TC_CHANNELS, LOGGER_CHANNELS, GRAPHTEC_IP,
+                           RIGOL_IP, RIGOL_CHANNELS, RIGOL_LIMITS, T_MAX, MAX_DATA_AGE, CAMERA_SOURCE,
+                           CAMERA_FPS, CAMERA_RETRY, CAMERA_WIDTH, DATA_DIR, LOG_PERIOD, RATE_WINDOW,
+                           ev, gui_log_queue, err)
+from tvac.graphtec import GraphtecInterface, MAX_RATE_WINDOW
+from tvac.rigol import RigolInterface
+from tvac.failsafe import Failsafe
+from tvac.camera import Camera, cv2
+from tvac.datalog import DataLog
+from tvac.widgets import Tile, button, Alarm, PALETTE, PSU_COLORS, VIEW_SPANS
 
-#===========================================================
-#   1. SETTINGS FILE
-#===========================================================
-
-SETTINGS_FILE = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).with_name("settings.toml")
-
-try:
-    with open(SETTINGS_FILE, "rb") as f:
-        cfg = tomllib.load(f)
-except FileNotFoundError:
-    sys.exit(f"Settings file not found: {SETTINGS_FILE}")
-except tomllib.TOMLDecodeError as e:
-    sys.exit(f"Mistake in {SETTINGS_FILE}: {e}\n"
-             f"    Check that line for a missing or extra quote \", bracket or =.")
-
-BASE_DIR = SETTINGS_FILE.resolve().parent      # relative paths in settings.toml start here
-
-
-#===========================================================
-#   2. DRIVER REPOS
-#   The GL840 and Rigol drivers live in their own git repos.
-#   [repos] in settings.toml says where, and optionally which
-#   version (tag / branch / commit) must be checked out.
-#===========================================================
-
-def find_git():
-    """git on PATH, else the one inside GitHub Desktop or Git for Windows, else [repos] git_exe."""
-    import glob
-    import shutil
-
-    exe = cfg.get("repos", {}).get("git_exe", "")
-    if exe:
-        return exe
-    if shutil.which("git"):
-        return "git"
-
-    local = os.environ.get("LOCALAPPDATA", "")
-    candidates = sorted(glob.glob(os.path.join(local, "GitHubDesktop", "app-*", "resources",
-                                               "app", "git", "cmd", "git.exe")), reverse=True)
-    candidates += [r"C:\Program Files\Git\cmd\git.exe", r"C:\Program Files (x86)\Git\cmd\git.exe"]
-    return next((c for c in candidates if os.path.isfile(c)), None)
-
-
-#===========================================================
-
-GIT_EXE = None
-
-
-def git(path, *args):
-    """Runs one git command in a repo folder and returns its output."""
-    global GIT_EXE
-    if GIT_EXE is None:
-        GIT_EXE = find_git()
-        if GIT_EXE is None:
-            sys.exit("git not found, but [repos] asks for a 'ref' to check the driver versions.\n"
-                     "    Install Git for Windows (git-scm.com), or set git_exe under [repos]\n"
-                     "    to the path of git.exe, or set ref = \"\" to skip the version check.")
-    try:
-        r = subprocess.run([GIT_EXE, "-C", str(path), *args], capture_output=True, text=True)
-    except FileNotFoundError:
-        sys.exit(f"git not found at '{GIT_EXE}'. Check git_exe under [repos] in {SETTINGS_FILE}.")
-    if r.returncode != 0:
-        raise RuntimeError(r.stderr.strip())
-    return r.stdout.strip()
-
-
-#===========================================================
-
-def check_repo_version(key, path, ref, allow_dirty):
-    """Stops the program unless the repo is checked out exactly at `ref`."""
-    try:
-        head = git(path, "rev-parse", "HEAD")
-    except RuntimeError:
-        sys.exit(f"[repos.{key}] {path} is not a git repository, but a ref '{ref}' is set.")
-
-    try:
-        wanted = git(path, "rev-parse", f"{ref}^{{commit}}")
-    except RuntimeError:
-        sys.exit(f"[repos.{key}] ref '{ref}' not found in {path}. Try: git -C \"{path}\" fetch --tags")
-
-    now = git(path, "describe", "--tags", "--always", "--dirty")
-    if head != wanted:
-        sys.exit(f"[repos.{key}] {path} is at '{now}', but settings ask for '{ref}'.\n"
-                 f"    Fix: git -C \"{path}\" checkout {ref}")
-
-    if git(path, "status", "--porcelain", "--untracked-files=no") and not allow_dirty:
-        sys.exit(f"[repos.{key}] {path} is at '{ref}' but has uncommitted changes ('{now}').\n"
-                 f"    Commit or stash them, or set allow_dirty = true for development.")
-
-    return f"{ref} ({now}, commit {head[:8]})"
-
-
-#===========================================================
-
-def repo_path(key):
-    """Folder of one driver from [repos.<key>], after the version check. None = use the pip-installed driver."""
-    entry = cfg.get("repos", {}).get(key, "")
-    if isinstance(entry, str):                       # short form:  graphtec = "../gl840-repo"
-        entry = {"path": entry}
-
-    value, ref = entry.get("path", ""), entry.get("ref", "")
-    if not value:
-        return None, "installed package"
-
-    path = Path(value)
-    if not path.is_absolute():
-        path = (BASE_DIR / path).resolve()
-    if not path.is_dir():
-        sys.exit(f"[repos.{key}] path = '{value}' -> folder not found: {path}")
-
-    version = check_repo_version(key, path, ref, entry.get("allow_dirty", False)) if ref else "no ref checked"
-    return path, version
-
-
-#===========================================================
-#   Import the drivers from the folders above
-
-DRIVER_VERSIONS = {}
-for key in ("graphtec", "rigol"):
-    path, DRIVER_VERSIONS[key] = repo_path(key)
-    if path is not None:
-        sys.path.insert(0, str(path))
-
-try:
-    import gl840
-    import rigol_dp832
-except ModuleNotFoundError as e:
-    sys.exit(f"Cannot import driver '{e.name}'. Check the folders in [repos] of {SETTINGS_FILE}.")
-
-from gl840 import GraphtecGL840
-from rigol_dp832 import RigolDP832
-
-try:
-    import cv2                                       # camera (pip install opencv-python)
-except ImportError:
-    cv2 = None
-
-try:
-    import winsound                                  # Windows: real two-tone beep
-except ImportError:
-    winsound = None                                  # other systems: Qt system beep
-
-
-#===========================================================
-#   3. SETTINGS VALUES
-#===========================================================
-
-def folder(value):
-    """Absolute path; relative ones start at the settings file's folder."""
-    p = Path(value)
-    return p if p.is_absolute() else BASE_DIR / p
-
-
-# GL840 data logger
-GRAPHTEC_IP     = cfg["graphtec"]["ip"]
-GRAPHTEC_PORT   = cfg["graphtec"].get("port", 8023)
-GRAPHTEC_PERIOD = cfg["graphtec"].get("period_s", 1.0)
-TC_CHANNELS     = cfg["graphtec"]["channels"]
-
-# Rigol power supply
-RIGOL_IP        = cfg["rigol"]["ip"]
-RIGOL_NAME      = cfg["rigol"].get("name", "PSU 1")
-RIGOL_CHANNELS  = cfg["rigol"]["channels"]
-RIGOL_GAP       = cfg["rigol"].get("command_gap_s", 0.15)    # pause after every Rigol call
-RIGOL_SETTLE    = cfg["rigol"].get("settle_s", 1.5)          # pause after connecting, before the first command
-_heaters        = cfg["rigol"].get("heater_channels", cfg["rigol"].get("heater_channel", []))
-HEATER_CHANNELS = [_heaters] if isinstance(_heaters, int) else list(_heaters)
-RIGOL_SETTINGS  = {int(ch): dict(v) for ch, v in cfg["rigol"]["channel_settings"].items()}
-
-# Failsafe
-T_MAX           = cfg["failsafe"]["t_max"]
-WARN_MARGIN     = cfg["failsafe"].get("warn_margin", 5.0)
-REARM_MARGIN    = cfg["failsafe"].get("rearm_margin", 2.0)
-MAX_DATA_AGE    = cfg["failsafe"].get("max_data_age_s", 5.0)
-
-# Camera:  a number = USB camera on this PC,  "http://<ip>:8080/video" = camera_server.py on another PC
-_cam            = cfg.get("camera", {})
-CAMERA_SOURCE   = _cam.get("source", _cam.get("index", 0)) if _cam.get("enabled", False) else None
-CAMERA_FPS      = _cam.get("fps", 15)
-CAMERA_RETRY    = _cam.get("retry_s", 10)               # s between reconnect tries after the camera dropped
-CAMERA_WIDTH    = _cam.get("panel_width", 320)
-SNAPSHOT_DIR    = folder(_cam.get("snapshot_dir", "snapshots"))
-
-# Data log
-_logcfg         = cfg.get("logging", {})
-DATA_DIR        = folder(_logcfg.get("data_dir", "."))
-LOG_PERIOD      = 1.0 / _logcfg["rate_hz"] if "rate_hz" in _logcfg else _logcfg.get("period_s", 1.0)
-LOG_PERIOD      = max(LOG_PERIOD, 0.05)                 # at most 20 samples per second
-
-
-#===========================================================
-#   4. LOGGING
-#   Everything goes to the console. Operator events ("TVAC")
-#   and warnings also go to the event log in the window and,
-#   while logging, to the events file.
-#===========================================================
-
-rootLogger = log.getLogger()
-rootLogger.setLevel("INFO")
-
-consoleHandler = log.StreamHandler()
-consoleHandler.setFormatter(log.Formatter(
-    fmt="{asctime}.{msecs:03.0f} - [{levelname}] [{name}] {message}",
-    style="{",
-    datefmt="%Y-%m-%d %H:%M:%S",
-))
-rootLogger.addHandler(consoleHandler)
-
-ev = log.getLogger("TVAC")                           # operator events
-gui_log_queue = queue.Queue()                        # any thread -> event log in the window
-
-
-def is_event(record):
-    return record.levelno >= log.WARNING or record.name == "TVAC"
-
-
-#===========================================================
-
-class GuiLogHandler(log.Handler):
-    """Puts events and warnings in a queue; the window shows them."""
-
-    def emit(self, record):
-        if is_event(record):
-            gui_log_queue.put(record)
-
-
-rootLogger.addHandler(GuiLogHandler())
-
-log.info(f"Settings: {SETTINGS_FILE.resolve()}")
-log.info(f"GL840 driver: {Path(gl840.__file__).resolve()}  [{DRIVER_VERSIONS['graphtec']}]")
-log.info(f"Rigol driver: {Path(rigol_dp832.__file__).resolve()}  [{DRIVER_VERSIONS['rigol']}]")
-
-
-#===========================================================
-
-def err(e):
-    """Short readable error text, e.g. 'ConnectionRefusedError: ...'."""
-    return f"{type(e).__name__}: {e}"
-
-
-#===========================================================
-#   5. ALARM
-#   Beeps every second while active, until silenced.
-#===========================================================
-
-class Alarm:
-
-    def __init__(self):
-        self.active = False
-        self.silenced = False
-
-    #===========================================================
-
-    def set_active(self, active):
-        if active and not self.active:
-            self.silenced = False                    # a new alarm always sounds again
-        self.active = active
-
-    #===========================================================
-
-    @property
-    def sounding(self):
-        return self.active and not self.silenced
-
-    #===========================================================
-
-    def tick(self):
-        """Called once a second: one beep if sounding."""
-        if not self.sounding:
-            return
-        if winsound:
-            threading.Thread(target=self._beep, daemon=True).start()
-        else:
-            QtWidgets.QApplication.beep()
-
-    #===========================================================
-
-    @staticmethod
-    def _beep():
-        winsound.Beep(1800, 250)
-        winsound.Beep(1200, 250)
-
-
-#===========================================================
-#   6. CAMERA
-#   Reads pictures in a background thread; the window shows
-#   the newest one. Connect tries once. If the camera drops
-#   later, it retries every CAMERA_RETRY s until Disconnect.
-#===========================================================
-
-class Camera:
-
-    def __init__(self, source):
-        self.source = source                         # number = USB, "http://..." = network stream
-        self.log = log.getLogger("Camera")
-        self.state = "connecting"                    # connecting / connected / reconnecting / failed
-        self._frame = None
-        self.last_frame_time = 0.0
-        self._lock = threading.Lock()
-        self._running = False
-
-    #===========================================================
-
-    def start(self):
-        self._running = True
-        threading.Thread(target=self._run, name="Camera", daemon=True).start()
-
-    #===========================================================
-
-    def stop(self):
-        self._running = False
-
-    #===========================================================
-
-    def latest(self):
-        """Copy of the newest picture, or None."""
-        with self._lock:
-            return None if self._frame is None else self._frame.copy()
-
-    #===========================================================
-
-    def age(self):
-        """Seconds since the last picture."""
-        return float("inf") if self.last_frame_time == 0 else time.time() - self.last_frame_time
-
-    #===========================================================
-
-    def _store(self, frame):
-        with self._lock:
-            self._frame = frame
-            self.last_frame_time = time.time()
-        if self.state != "connected":
-            self.log.info(f"Camera {self.source}: picture OK")
-            self.state = "connected"
-
-    #===========================================================
-
-    def _run(self):
-        while self._running:
-            try:
-                if isinstance(self.source, str):
-                    self._run_stream()
-                else:
-                    self._run_usb()
-            except Exception as e:
-                if not self._running:
-                    break
-                if self.last_frame_time == 0:            # never worked: one try only, then give up
-                    self.log.warning(f"Camera {self.source}: cannot connect: {err(e)}")
-                    self.state = "failed"
-                    self._running = False
-                    break
-                if self.state != "reconnecting":         # it worked before and dropped: retry slowly
-                    self.log.warning(f"Camera {self.source}: lost ({err(e)}). "
-                                     f"Retrying every {CAMERA_RETRY:.0f} s.")
-                    self.state = "reconnecting"
-            for _ in range(int(CAMERA_RETRY * 10)):     # wait, but stop at once on Disconnect
-                if not self._running:
-                    break
-                time.sleep(0.1)
-
-    #===========================================================
-
-    def _run_usb(self):
-        backend = cv2.CAP_DSHOW if sys.platform.startswith("win") else cv2.CAP_ANY   # DSHOW opens fast on Windows
-        cap = cv2.VideoCapture(self.source, backend)
-        try:
-            if not cap.isOpened():
-                raise ConnectionError("cannot open USB camera (cable? number?)")
-            while self._running:
-                ok, frame = cap.read()
-                if not ok:
-                    raise ConnectionError("USB camera stopped sending pictures")
-                self._store(frame)
-        finally:
-            cap.release()
-
-    #===========================================================
-
-    def _run_stream(self):
-        """MJPEG stream: cut the JPEG pictures out of the byte stream and decode them."""
-        import numpy as np
-        import urllib.request
-
-        JPEG_START, JPEG_END = b"\xff\xd8", b"\xff\xd9"
-        with urllib.request.urlopen(self.source, timeout=5) as r:
-            buf = b""
-            while self._running:
-                chunk = r.read1(65536)
-                if not chunk:
-                    raise ConnectionError("stream ended (camera PC stopped?)")
-                buf += chunk
-
-                start = buf.find(JPEG_START)
-                end = buf.find(JPEG_END, start + 2) if start >= 0 else -1
-                while start >= 0 and end >= 0:
-                    frame = cv2.imdecode(np.frombuffer(buf[start:end + 2], np.uint8), cv2.IMREAD_COLOR)
-                    buf = buf[end + 2:]
-                    if frame is not None:
-                        self._store(frame)
-                    start = buf.find(JPEG_START)
-                    end = buf.find(JPEG_END, start + 2) if start >= 0 else -1
-
-                if len(buf) > 10_000_000:            # something is wrong: start over
-                    buf = b""
-
-
-#===========================================================
-#   7. DATA LOG
-#   Start log -> one SQLite database in DATA_DIR:
-#       tvac_<date>_<time>.db
-#   with three tables:
-#       samples   one row every LOG_PERIOD (temperatures, PSU, failsafe)
-#       events    every event and warning (ON/OFF, trips, ...)
-#       info      test details: settings file, driver versions, limits
-#   Every row is saved at once (safe if the PC crashes).
-#   Open it with plot_log.py, DB Browser for SQLite, Excel
-#   (via plot_log.py --csv) or pandas.read_sql.
-#===========================================================
-
-class DataLog:
-
-    def __init__(self):
-        self.active = False
-        self.rows = 0
-        self.start_time = None
-        self.path = None
-        self._db = None
-        self._lock = threading.Lock()                # events arrive from several threads
-        self._handler = None
-        self._columns = []
-
-    #===========================================================
-
-    def start(self):
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        self.path = DATA_DIR / f"tvac_{time.strftime('%Y%m%d_%H%M%S')}.db"
-        self._db = sqlite3.connect(self.path, check_same_thread=False)
-        self._db.execute("PRAGMA journal_mode=WAL")  # fast, and safe if the PC crashes
-
-        # samples: one column per value
-        cols = [("time_unix", "REAL"), ("time", "TEXT"), ("elapsed_s", "REAL")]
-        cols += [(f"ch{ch}_degC", "REAL") for ch in TC_CHANNELS]
-        for ch in RIGOL_CHANNELS:
-            cols += [(f"psu{ch}_on", "INTEGER"), (f"psu{ch}_V", "REAL"), (f"psu{ch}_A", "REAL"), (f"psu{ch}_W", "REAL")]
-        cols += [("tmax_degC", "REAL"), ("limit_degC", "REAL"), ("failsafe_tripped", "INTEGER")]
-        self._columns = [c for c, _ in cols]
-        self._db.execute(f"CREATE TABLE samples ({', '.join(f'{c} {t}' for c, t in cols)})")
-        self._db.execute("CREATE TABLE events (time_unix REAL, time TEXT, level TEXT, source TEXT, message TEXT)")
-        self._db.execute("CREATE TABLE info (key TEXT PRIMARY KEY, value TEXT)")
-
-        # info: everything needed to understand this test later
-        info = {
-            "started": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "settings_file": str(SETTINGS_FILE.resolve()),
-            "settings_toml": SETTINGS_FILE.read_text(encoding="utf-8"),
-            "gl840_driver": DRIVER_VERSIONS["graphtec"],
-            "rigol_driver": DRIVER_VERSIONS["rigol"],
-            "thermocouple_channels": ", ".join(map(str, TC_CHANNELS)),
-            "psu_channels": ", ".join(map(str, RIGOL_CHANNELS)),
-            "heater_channels": ", ".join(map(str, HEATER_CHANNELS)),
-            "trip_limit_degC": str(T_MAX),
-            "log_period_s": str(LOG_PERIOD),
-        }
-        self._db.executemany("INSERT INTO info VALUES (?, ?)", info.items())
-        self._db.commit()
-
-        # events: same messages as the event log panel
-        self._handler = _DbEventHandler(self)
-        rootLogger.addHandler(self._handler)
-
-        self.active, self.rows, self.start_time = True, 0, time.time()
-        ev.info(f"Logging started: {self.path.name} in {DATA_DIR}, one sample every {LOG_PERIOD:g} s")
-        if LOG_PERIOD < GRAPHTEC_PERIOD:
-            ev.warning(f"Log period {LOG_PERIOD:g} s is shorter than the GL840 read period {GRAPHTEC_PERIOD:g} s: "
-                       f"temperatures will repeat between reads.")
-
-    #===========================================================
-
-    @staticmethod
-    def _time_text(t):
-        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)) + f".{int((t % 1) * 1000):03d}"
-
-    #===========================================================
-
-    def write(self, now, state, psu, t_max, tripped):
-        """One sample. psu = {ch: (on, V, A)}. None / NaN are stored as NULL."""
-        if not self.active:
-            return
-
-        def val(x):
-            return None if x is None or x != x else x               # x != x is True only for NaN
-
-        row = [now, self._time_text(now), round(now - self.start_time, 3)]
-        row += [val(state.get(ch)) for ch in TC_CHANNELS]
-        for ch in RIGOL_CHANNELS:
-            on, v, a = psu[ch]
-            v, a = val(v), val(a)
-            row += [int(on), v, a, None if v is None or a is None else v * a]
-        row += [val(t_max), T_MAX, int(tripped)]
-
-        with self._lock:
-            self._db.execute(f"INSERT INTO samples VALUES ({', '.join('?' * len(row))})", row)
-            self._db.commit()
-        self.rows += 1
-
-    #===========================================================
-
-    def add_event(self, record):
-        if not self.active:
-            return
-        with self._lock:
-            self._db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?)",
-                             (record.created, self._time_text(record.created), record.levelname,
-                              record.name, record.getMessage()))
-            self._db.commit()
-
-    #===========================================================
-
-    def stop(self):
-        if not self.active:
-            return
-        ev.info(f"Logging stopped: {self.rows} samples in {self.path.name}")
-        self.active = False
-        rootLogger.removeHandler(self._handler)
-        with self._lock:
-            self._db.close()
-
-
-#===========================================================
-
-class _DbEventHandler(log.Handler):
-    """Sends events and warnings into the events table while logging."""
-
-    def __init__(self, datalog):
-        super().__init__()
-        self.datalog = datalog
-
-    def emit(self, record):
-        if is_event(record):
-            self.datalog.add_event(record)
-
-
-#===========================================================
-#   8. SMALL WIDGETS
-#===========================================================
-
-TILE_STYLE = {                     # background, border
-    "normal": ("#e8f5e9", "#43a047"),
-    "warn":   ("#fff3e0", "#fb8c00"),
-    "alarm":  ("#ffebee", "#e53935"),
-    "off":    ("#f2f2f2", "#9e9e9e"),
-}
-
-PALETTE    = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b", "#e377c2", "#17becf"]
-PSU_COLORS = ["#7f7f7f", "#d62728", "#1f77b4", "#2ca02c"]
-VIEW_SPANS = {"Last 5 min": 300, "Last 30 min": 1800, "Last 2 h": 7200, "All": None, "Manual": None}
-
-
-class Tile(QtWidgets.QFrame):
-    """A coloured box: title, big value, small line under it."""
-
-    def __init__(self, title, color=None, size=20):
-        super().__init__()
-        self.setObjectName("tile")
-        lay = QtWidgets.QVBoxLayout(self)
-        lay.setContentsMargins(10, 6, 10, 6)
-        lay.setSpacing(0)
-
-        swatch = f"<span style='color:{color}'>&#9632;</span> " if color else ""
-        self.title = QtWidgets.QLabel(f"{swatch}{title}")
-        self.value = QtWidgets.QLabel("---")
-        self.sub = QtWidgets.QLabel("")
-        self.sub.setWordWrap(True)
-
-        f = self.value.font()
-        f.setPointSize(size)
-        f.setBold(True)
-        self.value.setFont(f)
-
-        for w in (self.title, self.value, self.sub):
-            lay.addWidget(w)
-        self.set("---", "off")
-
-    #===========================================================
-
-    def make_clickable(self, callback, tooltip=""):
-        """Calls callback() when the tile is clicked (hand cursor + tooltip)."""
-        self._on_click = callback
-        self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self.setToolTip(tooltip)
-
-    #===========================================================
-
-    def mousePressEvent(self, event):
-        if getattr(self, "_on_click", None) and event.button() == QtCore.Qt.MouseButton.LeftButton:
-            self._on_click()
-        super().mousePressEvent(event)
-
-    #===========================================================
-
-    def set(self, text, state, sub=""):
-        """state: normal (green), warn (orange), alarm (red), off (grey)."""
-        self.value.setText(text)
-        self.sub.setText(sub)
-        self.sub.setVisible(bool(sub))
-        bg, border = TILE_STYLE[state]
-        self.setStyleSheet(f"#tile {{background:{bg}; border:2px solid {border}; border-radius:8px;}}"
-                           f"#tile QLabel {{color:#222; background:transparent; border:none;}}")
-
-
-#===========================================================
-
-def button(text, color, height=36):
-    """A coloured push button that turns grey when disabled."""
-    b = QtWidgets.QPushButton(text)
-    b.setMinimumHeight(height)
-    b.setStyleSheet(f"QPushButton {{background:{color}; color:white; font-weight:bold; border-radius:6px;"
-                    f" padding:4px 10px;}} QPushButton:disabled {{background:#c8c8c8; color:#777;}}")
-    return b
-
-
-#===========================================================
-#   9. MAIN WINDOW
-#===========================================================
 
 class TvacMonitor(QtWidgets.QMainWindow):
 
     def __init__(self):
         super().__init__()
 
-        # devices (None = not connected)
-        self.gl = None                                       # GL840 driver
-        self.dp = None                                       # Rigol driver
-        self.rigol_lock = threading.RLock()                  # one Rigol call at a time
-        self._pending = {}                                   # results of background connects
-        self._connecting = set()
-
-        # failsafe
-        self.t_max = T_MAX
-        self.tripped = False
-        self.trip_reason = ""
+        # devices and rules
+        self.gl = GraphtecInterface()
+        self.rigol = RigolInterface()
+        self.failsafe = Failsafe()
         self.alarm = Alarm()
-
-        # data
+        self.camera = None                                   # Camera, None = not connected
         self.datalog = DataLog()
-        self.rigol_cmd = {ch: False for ch in RIGOL_CHANNELS}   # what we told each output to do
-        self.psu_real = {ch: None for ch in RIGOL_CHANNELS}     # what the Rigol reports
+
+        # data for the window
+        self.psu_real = {ch: None for ch in RIGOL_CHANNELS}  # what the Rigol reports
         self.times = []
         self.tdata = {ch: [] for ch in TC_CHANNELS}
         self.pdata = {ch: [] for ch in RIGOL_CHANNELS}
         self.tc_shown = {ch: True for ch in TC_CHANNELS}     # click a thermocouple tile to hide/show its line
         self.last_state = {ch: None for ch in TC_CHANNELS}
+        self.last_rates = {}                                 # °C/h per channel (tvac/graphtec.py)
+        self.keep_outputs = False                            # chosen when closing the window
         self.flash = False
-        self.colors = {ch: QtGui.QColor(PALETTE[i % len(PALETTE)]) for i, ch in enumerate(TC_CHANNELS)}
+        self.colors = {ch: QtGui.QColor(PALETTE[(ch - 1) % len(PALETTE)]) for ch in LOGGER_CHANNELS}
 
         self._build_window()
 
@@ -734,7 +114,6 @@ class TvacMonitor(QtWidgets.QMainWindow):
         self.event_log.setMaximumBlockCount(1000)
         self.log_dock = self._dock("Event log", self.event_log)
 
-        self.camera = None
         self.cam_dock = None
         if CAMERA_SOURCE is not None:
             self._build_camera_dock()
@@ -757,13 +136,13 @@ class TvacMonitor(QtWidgets.QMainWindow):
     #===========================================================
 
     def _build_top_bar(self):
-        """Start/Stop log and plot view: always visible under the banner."""
+        """Start/Stop test and plot view: always visible under the banner."""
         bar = QtWidgets.QHBoxLayout()
 
-        self.btn_log = button("Start log", "#2e7d32", 32)
+        self.btn_log = button("Start test", "#2e7d32", 32)
         self.btn_log.setMinimumWidth(120)
-        self.btn_log.clicked.connect(self.toggle_log)
-        self.lbl_log = QtWidgets.QLabel("Not logging")
+        self.btn_log.clicked.connect(self.toggle_test)
+        self.lbl_log = QtWidgets.QLabel("No test running")
         bar.addWidget(self.btn_log)
         bar.addWidget(self.lbl_log)
         bar.addStretch(1)
@@ -826,39 +205,76 @@ class TvacMonitor(QtWidgets.QMainWindow):
 
     def _build_thermocouple_box(self):
         box = QtWidgets.QGroupBox("Thermocouples")
-        g = QtWidgets.QGridLayout(box)
+        lay = QtWidgets.QVBoxLayout(box)
 
+        self.btn_channels = button("Channels ...", "#455a64", 28)
+        self.btn_channels.clicked.connect(self.choose_channels)
+
+        # °C/h window: only changes what the tiles show, so it can be changed at any time (also during a test)
+        self.spin_rate = QtWidgets.QSpinBox()
+        self.spin_rate.setRange(2, MAX_RATE_WINDOW)
+        self.spin_rate.setSuffix(" s")
+        self.spin_rate.setValue(int(RATE_WINDOW))
+        self.spin_rate.setKeyboardTracking(False)            # typing "60" applies 60, not 6 first
+        self.spin_rate.setToolTip("°C/h on the tiles = trend of the readings in this many seconds.\n"
+                                  "Longer = calmer, shorter = reacts faster. Display only, can be changed any time.")
+        self.spin_rate.valueChanged.connect(self.set_rate_window)
+
+        top = QtWidgets.QHBoxLayout()
+        top.addWidget(QtWidgets.QLabel("°C/h over"))
+        top.addWidget(self.spin_rate)
+        top.addStretch(1)
+        top.addWidget(self.btn_channels)
+        lay.addLayout(top)
+
+        self.tc_grid = QtWidgets.QGridLayout()
+        lay.addLayout(self.tc_grid)
         self.tc_tiles = {}
-        for i, ch in enumerate(TC_CHANNELS):
-            self.tc_tiles[ch] = Tile(f"CH{ch}", self.colors[ch].name(), size=18)
-            self.tc_tiles[ch].make_clickable(lambda c=ch: self.toggle_thermocouple(c),
-                                             "Click to hide / show this channel in the plot")
-            g.addWidget(self.tc_tiles[ch], i // 3, i % 3)
-
-        row = (len(TC_CHANNELS) + 2) // 3
         self.tile_max = Tile("Max temperature", size=18)
         self.tile_age = Tile("Logger data age", size=18)
-        g.addWidget(self.tile_max, row, 0)
-        g.addWidget(self.tile_age, row, 1)
+        self._fill_thermocouple_grid()
         return box
 
     #===========================================================
 
-    def _build_psu_box(self):
-        """One tile with ON / OFF per channel listed in settings.toml, plus ALL OFF."""
-        box = QtWidgets.QGroupBox("Power supply (Rigol DP832)")
-        g = QtWidgets.QGridLayout(box)
+    def _fill_thermocouple_grid(self):
+        """(Re)builds the tiles for the channels in TC_CHANNELS, 3 per row, max/age tiles below."""
+        for tile in self.tc_tiles.values():
+            self.tc_grid.removeWidget(tile)
+            tile.deleteLater()
+        self.tc_tiles = {}
 
+        for i, ch in enumerate(TC_CHANNELS):
+            self.tc_tiles[ch] = Tile(f"CH{ch}", self.colors[ch].name(), size=18)
+            self.tc_tiles[ch].make_clickable(lambda c=ch: self.toggle_thermocouple(c),
+                                             "Click to hide / show this channel in the plot")
+            self.tc_grid.addWidget(self.tc_tiles[ch], i // 3, i % 3)
+
+        row = (len(TC_CHANNELS) + 2) // 3
+        self.tc_grid.addWidget(self.tile_max, row, 0)
+        self.tc_grid.addWidget(self.tile_age, row, 1)
+
+    #===========================================================
+
+    def _build_psu_box(self):
+        """All three outputs: a tile with ON / OFF each, Settings ... for V / I / OVP / OCP / failsafe, ALL OFF."""
+        box = QtWidgets.QGroupBox("Power supply (Rigol DP832)")
+        lay = QtWidgets.QVBoxLayout(box)
+
+        self.btn_psu_settings = button("Settings ...", "#455a64", 28)
+        self.btn_psu_settings.clicked.connect(self.edit_psu_settings)
+        top = QtWidgets.QHBoxLayout()
+        top.addStretch(1)
+        top.addWidget(self.btn_psu_settings)
+        lay.addLayout(top)
+
+        g = QtWidgets.QGridLayout()
+        lay.addLayout(g)
         self.psu_tiles, self.btn_ch_on, self.btn_ch_off = {}, {}, {}
         for i, ch in enumerate(RIGOL_CHANNELS):
-            s = RIGOL_SETTINGS.get(ch, {})
-            name = f"CH{ch} (heater)" if ch in HEATER_CHANNELS else f"CH{ch}"
-            if s:
-                name += f"  {s.get('voltage', '?')} V / {s.get('current', '?')} A"
-
-            self.psu_tiles[ch] = Tile(name, size=16)
-            self.btn_ch_on[ch] = button("ON", "#2e7d32", 30)
-            self.btn_ch_off[ch] = button("OFF", "#616161", 30)
+            self.psu_tiles[ch] = Tile("", size=15)
+            self.btn_ch_on[ch] = button("ON", "#2e7d32", 28)
+            self.btn_ch_off[ch] = button("OFF", "#616161", 28)
             self.btn_ch_on[ch].clicked.connect(lambda _=False, c=ch: self.channel_on(c))
             self.btn_ch_off[ch].clicked.connect(lambda _=False, c=ch: self.channel_off(c))
 
@@ -868,12 +284,23 @@ class TvacMonitor(QtWidgets.QMainWindow):
             col = QtWidgets.QVBoxLayout()
             col.addWidget(self.psu_tiles[ch])
             col.addLayout(buttons)
-            g.addLayout(col, i // 2, i % 2)
+            g.addLayout(col, 0, i)
 
         self.btn_all_off = button("ALL OUTPUTS OFF", "#c62828", 34)
         self.btn_all_off.clicked.connect(self.all_off)
-        g.addWidget(self.btn_all_off, (len(RIGOL_CHANNELS) + 1) // 2, 0, 1, 2)
+        g.addWidget(self.btn_all_off, 1, 0, 1, len(RIGOL_CHANNELS))
+        self.update_psu_titles()
         return box
+
+    #===========================================================
+
+    def update_psu_titles(self):
+        """Tile titles: channel, failsafe mark, set voltage and current."""
+        for ch, tile in self.psu_tiles.items():
+            s = self.rigol.settings.get(ch)                  # read from the Rigol on connect
+            mark = " <span style='color:#c62828'><b>failsafe</b></span>" if ch in self.failsafe.channels else ""
+            setp = f"{s['voltage']:g} V / {s['current']:g} A" if s else "- V / - A"
+            tile.set_title(f"<b>CH{ch}</b>{mark}<br><span style='color:#555'>{setp}</span>")
 
     #===========================================================
 
@@ -888,14 +315,29 @@ class TvacMonitor(QtWidgets.QMainWindow):
         g.addWidget(self.btn_silence, 0, 0)
         g.addWidget(self.btn_rearm, 0, 1)
 
-        info = QtWidgets.QLabel(f"Trip limit <b>{self.t_max:.1f} °C</b>, "
-                                f"re-arm below <b>{self.t_max - REARM_MARGIN:.1f} °C</b>"
-                                f"<br><span style='color:#777'>set in {SETTINGS_FILE.name}</span>")
-        g.addWidget(info, 1, 0, 1, 2)
+        # trip limit: typing changes nothing until Set is pressed and confirmed
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QLabel("Trip limit"))
+        self.spin_limit = QtWidgets.QDoubleSpinBox()
+        self.spin_limit.setRange(-50, 300)
+        self.spin_limit.setDecimals(1)
+        self.spin_limit.setSingleStep(1)
+        self.spin_limit.setSuffix(" °C")
+        self.spin_limit.setValue(self.failsafe.limit)
+        self.spin_limit.valueChanged.connect(lambda _: self.update_limit_widgets())
+        row.addWidget(self.spin_limit, stretch=1)
+        self.btn_set_limit = button("Set", "#1565c0", 28)
+        self.btn_set_limit.clicked.connect(self.set_limit)
+        row.addWidget(self.btn_set_limit)
+        g.addLayout(row, 1, 0, 1, 2)
+
+        self.lbl_limit = QtWidgets.QLabel("")
+        g.addWidget(self.lbl_limit, 2, 0, 1, 2)
 
         self.lbl_rearm = QtWidgets.QLabel("")
         self.lbl_rearm.setWordWrap(True)
-        g.addWidget(self.lbl_rearm, 2, 0, 1, 2)
+        g.addWidget(self.lbl_rearm, 3, 0, 1, 2)
+        self.update_limit_widgets()
         return box
 
     #===========================================================
@@ -909,13 +351,12 @@ class TvacMonitor(QtWidgets.QMainWindow):
         self.tplot.setLabel("left", "Temperature", "°C")
         self.tplot.addLegend(offset=(10, 10), brush=pg.mkBrush(255, 255, 255, 210))
         self.limit_line = pg.InfiniteLine(
-            pos=self.t_max, angle=0, pen=pg.mkPen("r", width=2, style=QtCore.Qt.PenStyle.DashLine),
+            pos=self.failsafe.limit, angle=0, pen=pg.mkPen("r", width=2, style=QtCore.Qt.PenStyle.DashLine),
             label="Trip {value:.0f} °C", labelOpts={"position": 0.97, "color": "r", "anchors": [(1, 1), (1, 1)]})
         self.tplot.addItem(self.limit_line)
-        self.tcurves = {ch: self.tplot.plot(pen=pg.mkPen(self.colors[ch], width=2), name=f"CH{ch}")
-                        for ch in TC_CHANNELS}
-        for ch, curve in self.tcurves.items():          # clicking the legend also hides/shows a line
-            curve.visibleChanged.connect(lambda c=ch: self.line_visibility_changed(c))
+        self.tcurves = {}
+        for ch in TC_CHANNELS:
+            self._add_curve(ch)
 
         self.pplot = pg.PlotWidget(axisItems={"bottom": pg.DateAxisItem()}, background="w")
         self.pplot.setLabel("left", "PSU power", "W")
@@ -937,6 +378,13 @@ class TvacMonitor(QtWidgets.QMainWindow):
         box.addWidget(self.pplot)
         box.setSizes([600, 220])
         return box
+
+    #===========================================================
+
+    def _add_curve(self, ch):
+        """One temperature line. Clicking its legend entry also hides/shows it."""
+        self.tcurves[ch] = self.tplot.plot(pen=pg.mkPen(self.colors[ch], width=2), name=f"CH{ch}")
+        self.tcurves[ch].visibleChanged.connect(lambda c=ch: self.line_visibility_changed(c))
 
     #===========================================================
 
@@ -1045,21 +493,8 @@ class TvacMonitor(QtWidgets.QMainWindow):
         """Saves the current picture with date, time and max temperature written on it."""
         if self.camera is None:
             return
-        frame = self.camera.latest()
-        if frame is None:
-            ev.warning("Snapshot not saved: no picture from the camera.")
-            return
-
-        t_max = self.gl.max_temperature() if self.gl else None
-        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-        text = f"{stamp}   Tmax {t_max:.2f} C" if t_max is not None else stamp
-        cv2.rectangle(frame, (0, 0), (frame.shape[1], 34), (0, 0, 0), -1)
-        cv2.putText(frame, text, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-
-        SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
-        path = SNAPSHOT_DIR / f"{time.strftime('%Y%m%d_%H%M%S')}_{why}.png"
-        cv2.imwrite(str(path), frame)
-        ev.info(f"Snapshot saved: {path}")
+        _, t_max, _ = self.gl.readings()
+        self.camera.snapshot(why, f"Tmax {t_max:.2f} C" if t_max is not None else "")
 
     #===========================================================
     #   CONNECTIONS
@@ -1069,79 +504,22 @@ class TvacMonitor(QtWidgets.QMainWindow):
     #===========================================================
 
     def toggle_gl840(self):
-        if self.gl:
-            self._disconnect_gl840()
+        if not self.gl.connected:
+            self.gl.connect()
             return
-
-        self._connecting.add("gl")
-        ev.info(f"Connecting to GL840 at {GRAPHTEC_IP}:{GRAPHTEC_PORT} ...")
-
-        def work():
-            try:
-                try:
-                    gl = GraphtecGL840(ip=GRAPHTEC_IP, channels=TC_CHANNELS, name="GL840",
-                                       period=GRAPHTEC_PERIOD, port=GRAPHTEC_PORT)
-                except TypeError:                            # older driver without a port option
-                    gl = GraphtecGL840(ip=GRAPHTEC_IP, channels=TC_CHANNELS, name="GL840", period=GRAPHTEC_PERIOD)
-                    ev.warning("GL840 driver has no 'port' option (older version?): using its default port.")
-                gl.start_loop()                              # the driver reconnects by itself if the link drops
-                self._pending["gl"] = gl
-            except Exception as e:
-                ev.warning(f"GL840: cannot connect to {GRAPHTEC_IP}:{GRAPHTEC_PORT}: {err(e)}")
-                self._pending["gl"] = None
-
-        threading.Thread(target=work, daemon=True).start()
-
-    #===========================================================
-
-    def _disconnect_gl840(self):
         if self.heaters_on():
             self.heaters_off()
             ev.warning("Heaters switched OFF: no temperature monitoring without the GL840.")
-        gl, self.gl = self.gl, None
-        threading.Thread(target=gl.stop_loop, daemon=True).start()
-        ev.info("GL840 disconnected")
+        self.gl.disconnect()
 
     #===========================================================
 
     def toggle_rigol(self):
-        if self.dp:
-            self._disconnect_rigol()
-            return
-
-        self._connecting.add("dp")
-        ev.info(f"Connecting to Rigol at {RIGOL_IP} ...")
-
-        def work():
-            try:
-                with self.rigol_lock:
-                    try:                                     # new driver: measures only our channels
-                        dp = RigolDP832(ip=RIGOL_IP, settings_dict=RIGOL_SETTINGS, name=RIGOL_NAME,
-                                        channels=RIGOL_CHANNELS)
-                    except TypeError:                        # older driver without these options
-                        dp = RigolDP832(ip=RIGOL_IP, settings_dict=RIGOL_SETTINGS, name=RIGOL_NAME)
-                    time.sleep(RIGOL_GAP)
-                    dp.start_loop()
-                    time.sleep(RIGOL_SETTLE)                 # let its loop start before we send anything
-                    for ch in RIGOL_CHANNELS:                # start with every output OFF
-                        dp.Off(ch)
-                        time.sleep(RIGOL_GAP)
-                self._pending["dp"] = dp
-            except Exception as e:
-                ev.warning(f"Rigol: cannot connect to {RIGOL_IP}: {err(e)}")
-                self._pending["dp"] = None
-
-        threading.Thread(target=work, daemon=True).start()
-
-    #===========================================================
-
-    def _disconnect_rigol(self):
-        self.all_off()
-        dp, self.dp = self.dp, None
-        stop = getattr(dp, "stop_loop", None)
-        if stop:
-            threading.Timer(3, stop).start()                 # give its loop time to send OFF first
-        ev.info("Rigol disconnected")
+        if self.rigol.connected:
+            self.rigol.disconnect()
+            self.update_psu_titles()
+        else:
+            self.rigol.connect()
 
     #===========================================================
 
@@ -1160,22 +538,12 @@ class TvacMonitor(QtWidgets.QMainWindow):
 
     def poll_connections(self):
         """Picks up finished connects (5x a second) and refreshes the Connections box."""
-        if "gl" in self._pending:
-            self.gl = self._pending.pop("gl")
-            self._connecting.discard("gl")
-            if self.gl:
-                ev.info("GL840 connected")
-
-        if "dp" in self._pending:
-            self.dp = self._pending.pop("dp")
-            self._connecting.discard("dp")
-            self.rigol_cmd = {ch: False for ch in RIGOL_CHANNELS}
-            if self.dp:
-                ev.info("Rigol connected. All outputs OFF.")
-
+        self.gl.poll()
+        if self.rigol.poll():
+            self.update_psu_titles()
+            self.tick()
         if self.camera and self.camera.state == "failed":   # the one connect try did not work
             self.camera = None
-
         self.update_connection_widgets()
         self.drain_log()
 
@@ -1191,11 +559,11 @@ class TvacMonitor(QtWidgets.QMainWindow):
                 dot, text = "#9e9e9e", "not connected"
             label.setText(f"<span style='color:{dot}; font-size:14pt'>&#9679;</span> <b>{name}</b>  {text}")
 
-        show(self.lbl_gl, "GL840", self.gl is not None, "gl" in self._connecting, GRAPHTEC_IP)
-        show(self.lbl_dp, "Rigol", self.dp is not None, "dp" in self._connecting, RIGOL_IP)
-        for btn, device, key in ((self.btn_gl, self.gl, "gl"), (self.btn_dp, self.dp, "dp")):
-            btn.setText("Disconnect" if device else "Connect")
-            btn.setEnabled(key not in self._connecting)
+        show(self.lbl_gl, "GL840", self.gl.connected, self.gl.connecting, GRAPHTEC_IP)
+        show(self.lbl_dp, "Rigol", self.rigol.connected, self.rigol.connecting, RIGOL_IP)
+        for btn, device in ((self.btn_gl, self.gl), (self.btn_dp, self.rigol)):
+            btn.setText("Disconnect" if device.connected else "Connect")
+            btn.setEnabled(not device.connecting)
 
         if self.lbl_cam is not None:
             state = self.camera.state if self.camera else None
@@ -1208,114 +576,42 @@ class TvacMonitor(QtWidgets.QMainWindow):
             self.btn_cam.setEnabled(state != "connecting" and cv2 is not None)
 
     #===========================================================
-    #   RIGOL
-    #   Every call goes through rigol_call(): one at a time, with
-    #   a short pause after it, so commands never overlap.
-    #===========================================================
-
-    def rigol_call(self, method, *args, **kwargs):
-        """Returns the result, or raises nothing: errors are logged (the failsafe must keep running)."""
-        if self.dp is None:
-            return None
-        with self.rigol_lock:
-            try:
-                return getattr(self.dp, method)(*args, **kwargs)
-            except Exception as e:
-                ev.error(f"Rigol {method}{args}: {err(e)}")
-                raise
-            finally:
-                time.sleep(RIGOL_GAP)
-
-    #===========================================================
-
-    def rigol_on(self, ch):
-        if self.dp is None:
-            return
-        try:
-            self.rigol_call("On", ch)
-            self.rigol_cmd[ch] = True
-        except Exception:
-            pass                                             # already logged; output stays OFF
-
-    #===========================================================
-
-    def rigol_off(self, ch):
-        try:
-            self.rigol_call("Off", ch)
-        except Exception:
-            ev.critical(f"Could NOT switch Rigol CH{ch} OFF - check the power supply by hand!")
-        self.rigol_cmd[ch] = False
-
-    #===========================================================
-
-    def rigol_measure(self, ch):
-        """Latest measured (voltage [V], current [A], output state 'ON'/'OFF'/None) from the driver's loop."""
-        if self.dp is None or not hasattr(self.dp, "get_current_values"):
-            return float("nan"), float("nan"), None
-        values = self.dp.get_current_values([ch])[ch]       # no Rigol command: just the stored values
-        return values["V"], values["I"], values.get("State")
-
-    #===========================================================
-    #   SAFETY CHECKS
+    #   SAFETY
+    #   The rules are in tvac/failsafe.py; here they are applied
+    #   to the real Rigol outputs.
     #===========================================================
 
     def heaters_on(self):
-        return any(self.rigol_cmd.get(ch) for ch in HEATER_CHANNELS)
+        """True if any failsafe channel is commanded ON."""
+        return any(self.rigol.cmd.get(ch) for ch in self.failsafe.channels)
 
     #===========================================================
 
     def heaters_off(self):
-        for ch in HEATER_CHANNELS:
-            self.rigol_off(ch)
+        for ch in self.failsafe.channels:
+            self.rigol.off(ch)
 
     #===========================================================
 
     def heater_lock_reason(self):
-        """None if heaters may be switched on, otherwise a short reason why not."""
-        if self.gl is None:
-            return "GL840 not connected"
-        if self.tripped:
-            return "failsafe tripped, re-arm first"
-        if self.gl.data_age() > MAX_DATA_AGE:
-            return "no fresh GL840 data"
-        t = self.gl.max_temperature()
-        if t is not None and t >= self.t_max:
-            return f"{t:.1f} °C at or above the limit"
-        return None
+        _, t_max, age = self.gl.readings()
+        return self.failsafe.heater_lock_reason(self.gl.connected, t_max, age)
 
     #===========================================================
 
     def rearm_blocker(self):
-        """None if the failsafe may be re-armed now, otherwise what still has to happen."""
-        if self.gl is None:
-            return "Connect the GL840 first."
-        if self.gl.data_age() > MAX_DATA_AGE:
-            return "Waiting for fresh data from the GL840."
-        need = self.t_max - REARM_MARGIN
-        hot = {ch: v for ch, v in self.gl.get_state().items() if v is not None and v >= need}
-        if hot:
-            ch, v = max(hot.items(), key=lambda kv: kv[1])
-            return (f"Wait until all channels are below {need:.1f} °C "
-                    f"(CH{ch} is at {v:.1f} °C, {v - need:.1f} °C to go).")
-        return None
+        state, _, age = self.gl.readings()
+        return self.failsafe.rearm_blocker(self.gl.connected, state, age)
 
     #===========================================================
 
     def check_failsafe(self, t_max, age):
-        """Trips (heaters OFF) if too hot, or if the data stops while a heater is on."""
-        if self.tripped:
-            return
-        reason = None
-        if t_max is not None and t_max > self.t_max:
-            reason = f"T {t_max:.1f} °C above {self.t_max:.0f} °C limit"
-        elif self.heaters_on() and age > MAX_DATA_AGE:
-            reason = f"no GL840 data for {age:.0f} s"
+        """Trips (failsafe channels OFF) if too hot, or if the data stops while a heater is on."""
+        reason = self.failsafe.check(t_max, age, self.heaters_on(), self.gl.connected)
         if reason is None:
             return
-
         self.heaters_off()
-        self.tripped, self.trip_reason = True, reason
-        ev.critical(f"FAILSAFE: {reason} -> heater channel(s) {HEATER_CHANNELS} OFF")
+        ev.critical(f"FAILSAFE: {reason} -> heater channel(s) {self.failsafe.channels} OFF")
         self.snapshot("trip")                                # picture of the moment it tripped
 
     #===========================================================
@@ -1323,29 +619,27 @@ class TvacMonitor(QtWidgets.QMainWindow):
     #===========================================================
 
     def channel_on(self, ch):
-        if self.dp is None:
+        if not self.rigol.connected:
             ev.warning(f"CH{ch} ON refused: the Rigol is not connected.")
             return
-        if ch in HEATER_CHANNELS:
+        if ch in self.failsafe.channels:
             why = self.heater_lock_reason()
             if why:
                 ev.warning(f"CH{ch} (heater) ON refused: {why}.")
                 return
-        self.rigol_on(ch)
-        ev.info(f"Rigol CH{ch} ON by operator")
+        if self.rigol.on(ch):
+            ev.info(f"Rigol CH{ch} ON by operator")
 
     #===========================================================
 
     def channel_off(self, ch):
-        self.rigol_off(ch)
+        self.rigol.off(ch)
         ev.info(f"Rigol CH{ch} OFF by operator")
 
     #===========================================================
 
     def all_off(self):
-        for ch in RIGOL_CHANNELS:
-            self.rigol_off(ch)
-        ev.info("All Rigol outputs OFF")
+        self.rigol.all_off()
 
     #===========================================================
 
@@ -1361,10 +655,238 @@ class TvacMonitor(QtWidgets.QMainWindow):
             ev.warning(f"Cannot re-arm yet: {why}")
             QtWidgets.QMessageBox.information(self, "Cannot re-arm yet", why)
             return
-        self.tripped, self.trip_reason = False, ""
+        self.failsafe.rearm()
         self.alarm.set_active(False)
         ev.info("Failsafe re-armed. Heaters stay OFF until you switch them on.")
         self.tick()
+
+    #===========================================================
+
+    def set_limit(self):
+        """Set pressed: confirm, then use the new trip limit (for this session; settings.toml keeps its value)."""
+        new, old = round(self.spin_limit.value(), 1), self.failsafe.limit
+        if new == old:
+            return
+        msg = f"Change the trip limit from {old:.1f} °C to {new:.1f} °C?"
+        _, t, _ = self.gl.readings()
+        if t is not None and t > new:
+            msg += f"\n\nWarning: {t:.1f} °C is already above {new:.1f} °C. The failsafe will trip at once."
+        answer = QtWidgets.QMessageBox.question(self, "Change trip limit", msg)
+        if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+            self.spin_limit.setValue(old)                    # back to the active value
+            return
+        ev.info(f"Trip limit changed from {old:.1f} °C to {new:.1f} °C by operator")
+        self.failsafe.limit = new
+        self.limit_line.setValue(new)
+        self.update_limit_widgets()
+        self.tick()
+
+    #===========================================================
+
+    def update_limit_widgets(self):
+        limit = self.failsafe.limit
+        pending = round(self.spin_limit.value(), 1) != limit
+        self.btn_set_limit.setEnabled(pending)
+        note = f"settings file: {T_MAX:.1f} °C" if limit != T_MAX else f"from {SETTINGS_FILE.name}"
+        text = f"Active: <b>{limit:.1f} °C</b> ({note}), re-arm below <b>{self.failsafe.rearm_level():.1f} °C</b>"
+        if pending:
+            text += "<br><span style='color:#c62828'>Press Set to use the new value.</span>"
+        self.lbl_limit.setText(text)
+
+    #===========================================================
+
+    def choose_channels(self):
+        """Channels... pressed: pick logger channels CH1..CH20 (only while no test runs)."""
+        if self.datalog.active:
+            QtWidgets.QMessageBox.information(self, "Channels", "Stop the test before changing channels.")
+            return
+
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("Thermocouple channels")
+        lay = QtWidgets.QVBoxLayout(dlg)
+        lay.addWidget(QtWidgets.QLabel("Channels to read, show, log and watch with the failsafe:"))
+
+        grid = QtWidgets.QGridLayout()
+        boxes = {}
+        for ch in LOGGER_CHANNELS:
+            boxes[ch] = QtWidgets.QCheckBox(f"CH{ch}")
+            boxes[ch].setChecked(ch in TC_CHANNELS)
+            grid.addWidget(boxes[ch], (ch - 1) // 5, (ch - 1) % 5)
+        lay.addLayout(grid)
+
+        quick = QtWidgets.QHBoxLayout()
+        for text, state in (("All", True), ("None", False)):
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(lambda _=False, st=state: [x.setChecked(st) for x in boxes.values()])
+            quick.addWidget(b)
+        quick.addStretch(1)
+        lay.addLayout(quick)
+        lay.addWidget(self._ok_cancel(dlg))
+
+        if not self.run_dialog(dlg):
+            return
+        chosen = [ch for ch in LOGGER_CHANNELS if boxes[ch].isChecked()]
+        if not chosen:
+            QtWidgets.QMessageBox.warning(self, "Channels", "Select at least one channel.")
+            return
+        self.apply_channels(chosen)
+
+    #===========================================================
+
+    def apply_channels(self, chosen):
+        """Switches to a new set of thermocouple channels: tiles, plot lines, GL840 reads, failsafe."""
+        if chosen == TC_CHANNELS:
+            return
+        added = [ch for ch in chosen if ch not in TC_CHANNELS]
+        removed = [ch for ch in TC_CHANNELS if ch not in chosen]
+        self.gl.set_channels(chosen)                         # also changes TC_CHANNELS for every file
+
+        # plot lines: remove old ones, add new ones (with an empty past)
+        for ch in removed:
+            self.tplot.removeItem(self.tcurves.pop(ch))
+            self.tdata.pop(ch, None)
+            self.tc_shown.pop(ch, None)
+        for ch in added:
+            self._add_curve(ch)
+            self.tdata[ch] = [float("nan")] * len(self.times)
+            self.tc_shown[ch] = True
+
+        # legend in channel order
+        legend = self.tplot.plotItem.legend
+        legend.clear()
+        for ch in sorted(self.tcurves):
+            legend.addItem(self.tcurves[ch], f"CH{ch}")
+
+        self.last_state = {ch: self.last_state.get(ch) for ch in chosen}
+        self._fill_thermocouple_grid()
+        ev.info(f"Thermocouple channels changed to {', '.join(f'CH{c}' for c in chosen)}"
+                + (f"  (added {added})" if added else "") + (f"  (removed {removed})" if removed else ""))
+        self.tick()
+
+    #===========================================================
+
+    def edit_psu_settings(self):
+        """Settings ... pressed: V / I / OVP / OCP and failsafe per channel. Applied only after OK + Yes."""
+        if self.datalog.active:
+            QtWidgets.QMessageBox.information(self, "Power supply", "Stop the test before changing the power supply.")
+            return
+        if not self.rigol.connected:
+            QtWidgets.QMessageBox.information(self, "Power supply", "Connect the Rigol first: the settings are "
+                                                                    "read from it and sent to it.")
+            return
+
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("Power supply settings")
+        lay = QtWidgets.QVBoxLayout(dlg)
+        grid = QtWidgets.QGridLayout()
+        for col, text in enumerate(["", "Failsafe", "Voltage [V]", "Current [A]", "OVP [V]", "OCP [A]"]):
+            grid.addWidget(QtWidgets.QLabel(f"<b>{text}</b>"), 0, col)
+
+        def spin(value, top, decimals):
+            sp = QtWidgets.QDoubleSpinBox()
+            sp.setRange(0, top)
+            sp.setDecimals(decimals)
+            sp.setSingleStep(10 ** -min(decimals, 1))
+            sp.setValue(value)
+            return sp
+
+        rows = {}
+        for r, ch in enumerate(RIGOL_CHANNELS, start=1):
+            s = self.rigol.settings[ch]
+            vmax, imax, ovpmax, ocpmax = RIGOL_LIMITS[ch]
+            fs = QtWidgets.QCheckBox()
+            fs.setChecked(ch in self.failsafe.channels)
+            v = spin(s["voltage"], vmax, 3)
+            a = spin(s["current"], imax, 3)
+            ovp = spin(s.get("ovp", vmax * 1.1), ovpmax, 3)
+            ocp = spin(s.get("ocp", imax * 1.1), ocpmax, 3)
+            grid.addWidget(QtWidgets.QLabel(f"<b>CH{ch}</b>"), r, 0)
+            for col, w in enumerate((fs, v, a, ovp, ocp), start=1):
+                grid.addWidget(w, r, col)
+            rows[ch] = (fs, v, a, ovp, ocp)
+        lay.addLayout(grid)
+
+        note = QtWidgets.QLabel("Failsafe channels are switched OFF when the trip limit is exceeded, and can "
+                                "only be switched ON when it is safe.\nCH1/CH2: max 30 V, 3 A.   CH3: max 5 V, 3 A.")
+        note.setStyleSheet("color:#555")
+        lay.addWidget(note)
+        lay.addWidget(self._ok_cancel(dlg))
+
+        if not self.run_dialog(dlg):
+            return
+
+        new_settings, new_failsafe = {}, []
+        for ch, (fs, v, a, ovp, ocp) in rows.items():
+            new_settings[ch] = {"voltage": round(v.value(), 3), "current": round(a.value(), 3),
+                                "ovp": round(ovp.value(), 3), "ocp": round(ocp.value(), 3)}
+            if fs.isChecked():
+                new_failsafe.append(ch)
+        self.apply_psu_settings(new_settings, new_failsafe)
+
+    #===========================================================
+
+    def apply_psu_settings(self, new_settings, new_failsafe):
+        """Shows what changes, warns about odd values, asks Yes/No, then uses (and sends) the new settings."""
+        lines, warnings, changed = [], [], []
+        for ch in RIGOL_CHANNELS:
+            old, new = self.rigol.settings[ch], new_settings[ch]
+            diffs = [f"{k} {old.get(k, '-')} -> {new[k]}" for k in ("voltage", "current", "ovp", "ocp")
+                     if old.get(k) != new[k]]
+            if (ch in self.failsafe.channels) != (ch in new_failsafe):
+                diffs.append("failsafe " + ("ON" if ch in new_failsafe else "OFF"))
+            if diffs:
+                lines.append(f"CH{ch}: " + ", ".join(diffs))
+                changed.append(ch)
+            if new["ovp"] < new["voltage"]:
+                warnings.append(f"CH{ch}: OVP {new['ovp']:g} V is below the voltage {new['voltage']:g} V "
+                                f"- the output would switch off at once.")
+            if new["ocp"] < new["current"]:
+                warnings.append(f"CH{ch}: OCP {new['ocp']:g} A is below the current limit {new['current']:g} A "
+                                f"- the Rigol switches off at {new['ocp']:g} A before the current limit is reached.")
+        if not changed:
+            return
+
+        msg = "Apply these power supply settings?\n\n" + "\n".join(lines)
+        if warnings:
+            msg += "\n\nWarning:\n" + "\n".join(warnings)
+        msg += "\n\nThe new values are sent to the Rigol now."
+        answer = QtWidgets.QMessageBox.question(self, "Power supply settings", msg)
+        if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+
+        self.rigol.settings.clear()
+        self.rigol.settings.update(new_settings)             # same dict the driver got at connect
+        self.failsafe.channels[:] = new_failsafe
+        for line in lines:
+            ev.info(f"Power supply settings changed: {line}")
+        for ch in changed:
+            self.rigol.apply(ch)
+        self.update_psu_titles()
+        self.tick()
+
+    #===========================================================
+
+    @staticmethod
+    def _ok_cancel(dlg):
+        box = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Ok |
+                                         QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+        box.accepted.connect(dlg.accept)
+        box.rejected.connect(dlg.reject)
+        return box
+
+    #===========================================================
+
+    def run_dialog(self, dlg):
+        """Shows a dialog and returns True for OK (separate function so tests can replace it)."""
+        return dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted
+
+    #===========================================================
+
+    def set_rate_window(self, seconds):
+        """'°C/h over' changed: tiles use the new window at once (readings of the last hour are kept)."""
+        self.gl.rate_window = seconds
+        ev.info(f"°C/h now over the last {seconds} s")
+        self.update_tiles(*self.tile_inputs)
 
     #===========================================================
 
@@ -1376,38 +898,68 @@ class TvacMonitor(QtWidgets.QMainWindow):
 
     def line_visibility_changed(self, ch):
         """A line was hidden or shown (tile click or legend click): grey or colour the tile to match."""
+        if ch not in self.tcurves or ch not in self.tc_tiles:    # channel just removed
+            return
         self.tc_shown[ch] = self.tcurves[ch].isVisible()
         self.update_tc_tile(ch, self.last_state.get(ch))
 
     #===========================================================
 
-    def toggle_log(self):
+    def toggle_test(self):
+        """Start test: confirm, then log and lock channels + PSU settings. Stop test: confirm, unlock."""
         if self.datalog.active:
+            answer = QtWidgets.QMessageBox.question(
+                self, "Stop test", "Stop the test?\n\nLogging stops and channels and power supply settings "
+                                   "can be changed again. The outputs stay as they are.")
+            if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+                return
             self.log_timer.stop()
             self.datalog.stop()
+            ev.info("Test stopped")
         else:
+            psu = "\n".join(f"      CH{ch}: {s['voltage']:g} V, {s['current']:g} A"
+                            + (f", OVP {s['ovp']:g} V" if "ovp" in s else "")
+                            + (f", OCP {s['ocp']:g} A" if "ocp" in s else "")
+                            + ("   (failsafe)" if ch in self.failsafe.channels else "")
+                            for ch, s in self.rigol.settings.items()) or "      (Rigol not connected)"
+            msg = ("Start the test?\n\n"
+                   "While the test runs:\n"
+                   "  - all data is logged\n"
+                   "  - thermocouple channels cannot be added or removed\n"
+                   "  - power supply settings and failsafe channels cannot be changed\n\n"
+                   f"Thermocouples: {', '.join(f'CH{c}' for c in TC_CHANNELS)}\n"
+                   f"Trip limit: {self.failsafe.limit:.1f} °C\n"
+                   f"Power supply:\n{psu}")
+            answer = QtWidgets.QMessageBox.question(self, "Start test", msg)
+            if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+                return
             try:
-                self.datalog.start()
+                self.datalog.start(self.failsafe.limit, self.rigol.settings, self.failsafe.channels)
+                ev.info("Test started: thermocouple channels, power supply settings and failsafe channels locked")
                 self.log_sample()                            # first sample right away
                 self.log_timer.start(int(LOG_PERIOD * 1000))
             except (OSError, sqlite3.Error) as e:
-                ev.error(f"Cannot start logging in {DATA_DIR}: {err(e)}")
-        self.update_log_widgets()
+                ev.error(f"Cannot start the test log in {DATA_DIR}: {err(e)}")
+        self.tick()                                          # banner and locked buttons update at once
+
+    #===========================================================
+
+    def psu_values(self):
+        """{ch: (commanded ON, V, A)} and {ch: real state} from the Rigol driver's stored values."""
+        psu, real = {}, {}
+        for ch in RIGOL_CHANNELS:
+            v, a, real[ch] = self.rigol.measure(ch) if self.rigol.connected else (None, None, None)
+            psu[ch] = (self.rigol.cmd[ch], v, a)
+        return psu, real
 
     #===========================================================
 
     def log_sample(self):
         """Every LOG_PERIOD: stores the newest values (already measured by the drivers, no extra traffic)."""
-        if self.gl:
-            state, t_max = self.gl.get_state(), self.gl.max_temperature()
-        else:
-            state, t_max = {ch: None for ch in TC_CHANNELS}, None
-        psu = {}
-        for ch in RIGOL_CHANNELS:
-            v, a, _ = self.rigol_measure(ch) if self.dp else (None, None, None)
-            psu[ch] = (self.rigol_cmd[ch], v, a)
+        state, t_max, _ = self.gl.readings()
+        psu, _ = self.psu_values()
         try:
-            self.datalog.write(time.time(), state, psu, t_max, self.tripped)
+            self.datalog.write(time.time(), state, psu, t_max, self.failsafe.limit, self.failsafe.tripped)
         except sqlite3.Error as e:
             self.log_timer.stop()
             self.datalog.active = False
@@ -1421,34 +973,26 @@ class TvacMonitor(QtWidgets.QMainWindow):
         now = time.time()
 
         # 1. read the latest values (the drivers' own threads keep them fresh)
-        if self.gl:
-            state, t_max, age = self.gl.get_state(), self.gl.max_temperature(), self.gl.data_age()
-        else:
-            state, t_max, age = {ch: None for ch in TC_CHANNELS}, None, float("inf")
-        over = t_max is not None and t_max > self.t_max
+        state, t_max, age = self.gl.readings()
+        over = self.failsafe.is_over(t_max)
         self.last_state = state
 
         # 2. failsafe and alarm
         self.check_failsafe(t_max, age)
-        self.alarm.set_active(self.tripped or over)
+        self.alarm.set_active(self.failsafe.tripped or over)
         self.alarm.tick()
 
-        # 3. console
-        if self.gl:
-            self.gl.print_state()
-        if self.dp:
-            self.dp.print_state(channel_id_list=RIGOL_CHANNELS)   # stored values only, no Rigol command
+        # 3. console (stored values only, no extra device traffic)
+        self.gl.print_state()
+        self.rigol.print_state()
 
         # 4. PSU values for the window (the data log has its own timer)
-        psu, self.psu_real = {}, {}
-        for ch in RIGOL_CHANNELS:
-            v, a, real = self.rigol_measure(ch) if self.dp else (None, None, None)
-            psu[ch] = (self.rigol_cmd[ch], v, a)
-            self.psu_real[ch] = real
+        psu, self.psu_real = self.psu_values()
 
         # 5. window
         self.update_plots(now, state, psu)
-        self.update_tiles(state, t_max, age, over, psu)
+        self.tile_inputs = (state, t_max, age, over, psu)    # kept so a setting change can redraw the tiles
+        self.update_tiles(*self.tile_inputs)
         self.update_banner(age, over)
         self.update_buttons()
         self.update_log_widgets()
@@ -1479,7 +1023,10 @@ class TvacMonitor(QtWidgets.QMainWindow):
     #===========================================================
 
     def update_tiles(self, state, t_max, age, over, psu):
+        fs = self.failsafe
+
         # thermocouples
+        self.last_rates = self.gl.rates()
         for ch in self.tc_tiles:
             self.update_tc_tile(ch, state[ch])
 
@@ -1487,9 +1034,9 @@ class TvacMonitor(QtWidgets.QMainWindow):
         if t_max is None:
             self.tile_max.set("---", "off")
         else:
-            st = "alarm" if over else "warn" if t_max > self.t_max - WARN_MARGIN else "normal"
-            self.tile_max.set(f"{t_max:.2f} °C", st, f"limit {self.t_max:.0f} °C")
-        if self.gl is None:
+            st = "alarm" if over else "warn" if fs.is_warning(t_max) else "normal"
+            self.tile_max.set(f"{t_max:.2f} °C", st, f"limit {fs.limit:.0f} °C")
+        if not self.gl.connected:
             self.tile_age.set("---", "off", "not connected")
         else:
             self.tile_age.set(f"{age:.0f} s" if age != float("inf") else "---",
@@ -1499,7 +1046,7 @@ class TvacMonitor(QtWidgets.QMainWindow):
         lock = self.heater_lock_reason()
         for ch, tile in self.psu_tiles.items():
             on, v, a = psu[ch]
-            if self.dp is None:
+            if not self.rigol.connected:
                 tile.set("---", "off", "not connected")
                 continue
             meas = "" if v is None or v != v else f"{v * a:.2f} W  ({v:.2f} V, {a:.3f} A)"
@@ -1508,7 +1055,7 @@ class TvacMonitor(QtWidgets.QMainWindow):
                 tile.set("OFF", "warn", "switched off by the Rigol itself (OCP/OVP?)")
             elif real == "ON" and not on:
                 tile.set("ON", "alarm", "ON although commanded OFF (front panel?)")
-            elif not on and ch in HEATER_CHANNELS and lock:
+            elif not on and ch in fs.channels and lock:
                 tile.set("OFF", "off", f"locked: {lock}")    # tells why ON is grey
             else:
                 tile.set("ON" if on else "OFF", "normal" if on else "off", meas)
@@ -1516,42 +1063,50 @@ class TvacMonitor(QtWidgets.QMainWindow):
     #===========================================================
 
     def update_tc_tile(self, ch, v):
-        """One thermocouple tile. Hidden from the plot = grey, but the value is still shown
-        (and it still turns red above the limit: the failsafe watches it anyway)."""
+        """One thermocouple tile: value, trend in °C/h, and a note. Hidden from the plot = grey, but the
+        value is still shown (and it still turns red above the limit: the failsafe watches it anyway)."""
         tile = self.tc_tiles[ch]
         shown = self.tc_shown[ch]
-        hidden = "" if shown else "hidden from plot (click to show)"
+        rate = self.last_rates.get(ch)
+        trend = f"{rate:+.1f} °C/h" if rate is not None else "- °C/h"
+        hidden = "hidden from plot (click to show)"
         if v is None:
             tile.set("---", "off", "no reading" if shown else hidden)
-        elif v > self.t_max:
-            tile.set(f"{v:.2f} °C", "alarm", "above limit" if shown else f"above limit, {hidden}")
+        elif self.failsafe.is_over(v):
+            tile.set(f"{v:.2f} °C", "alarm", f"{trend}\nabove limit" + ("" if shown else f", {hidden}"))
         elif not shown:
-            tile.set(f"{v:.2f} °C", "off", hidden)
-        elif v > self.t_max - WARN_MARGIN:
-            tile.set(f"{v:.2f} °C", "warn", f"{self.t_max - v:.1f} °C to limit")
+            tile.set(f"{v:.2f} °C", "off", f"{trend}\n{hidden}")
+        elif self.failsafe.is_warning(v):
+            tile.set(f"{v:.2f} °C", "warn", f"{trend}\n{self.failsafe.limit - v:.1f} °C to limit")
         else:
-            tile.set(f"{v:.2f} °C", "normal")
+            tile.set(f"{v:.2f} °C", "normal", trend)
 
     #===========================================================
 
     def update_banner(self, age, over):
+        fs = self.failsafe
         heaters = "ON" if self.heaters_on() else "OFF"
-        if self.tripped:
+        if fs.tripped:
             self.flash = not self.flash if self.alarm.sounding else False
             bg = "#b71c1c" if self.flash else "#e53935"
-            text = f"FAILSAFE TRIPPED: {self.trip_reason}  -  heaters OFF"
+            text = f"FAILSAFE TRIPPED: {fs.reason}  -  heaters OFF"
         elif over:
             bg, text = "#e53935", "ABOVE LIMIT"
-        elif self.gl is None or self.dp is None:
-            missing = " and ".join(n for n, d in (("GL840", self.gl), ("Rigol", self.dp)) if d is None)
+        elif self.heaters_on() and not self.gl.connected:
+            self.flash = not self.flash
+            bg = "#b71c1c" if self.flash else "#e53935"
+            on = ", ".join(f"CH{ch}" for ch in self.failsafe.channels if self.rigol.cmd.get(ch))
+            text = f"Heater {on} is ON but NOT monitored  -  connect the GL840"
+        elif not self.gl.connected or not self.rigol.connected:
+            missing = " and ".join(n for n, d in (("GL840", self.gl), ("Rigol", self.rigol)) if not d.connected)
             bg, text = "#616161", f"Not connected: {missing}  -  heaters locked OFF"
         elif age > MAX_DATA_AGE:
             bg, text = "#ef6c00", f"No GL840 data for {age:.0f} s (reconnecting)  -  heaters locked OFF"
         else:
-            bg, text = "#2e7d32", f"Failsafe armed  -  limit {self.t_max:.0f} °C  -  heaters {heaters}"
+            bg, text = "#2e7d32", f"Failsafe armed  -  limit {fs.limit:.0f} °C  -  heaters {heaters}"
 
         if self.datalog.active:
-            text += "  -  LOGGING"
+            text += "  -  TEST RUNNING"
         self.banner.setText(text)
         self.banner.setStyleSheet(f"background:{bg}; color:white; border-radius:8px;")
 
@@ -1560,22 +1115,31 @@ class TvacMonitor(QtWidgets.QMainWindow):
     def update_buttons(self):
         """Buttons are only clickable when they make sense; tooltips say why not."""
         lock = self.heater_lock_reason()
+        connected = self.rigol.connected
         for ch in RIGOL_CHANNELS:
-            on = self.rigol_cmd[ch]
-            heater_locked = ch in HEATER_CHANNELS and lock is not None
-            self.btn_ch_on[ch].setEnabled(self.dp is not None and not on and not heater_locked)
-            self.btn_ch_off[ch].setEnabled(self.dp is not None and on)
-            if self.dp is None:
+            on = self.rigol.cmd[ch]
+            heater_locked = ch in self.failsafe.channels and lock is not None
+            self.btn_ch_on[ch].setEnabled(connected and not on and not heater_locked)
+            self.btn_ch_off[ch].setEnabled(connected and on)
+            if not connected:
                 self.btn_ch_on[ch].setToolTip("Rigol not connected")
             elif heater_locked:
                 self.btn_ch_on[ch].setToolTip(f"Heater locked: {lock}")
             else:
                 self.btn_ch_on[ch].setToolTip("")
-        self.btn_all_off.setEnabled(self.dp is not None and any(self.rigol_cmd.values()))
+        self.btn_all_off.setEnabled(connected and any(self.rigol.cmd.values()))
 
         self.btn_silence.setEnabled(self.alarm.sounding)
-        self.btn_rearm.setEnabled(self.tripped)
-        if self.tripped:
+        self.btn_rearm.setEnabled(self.failsafe.tripped)
+        running = self.datalog.active                        # a test locks channels and PSU settings
+        self.btn_channels.setEnabled(not running)
+        self.btn_channels.setToolTip("Locked while the test runs" if running
+                                     else "Choose which logger channels (CH1-CH20) to use")
+        self.btn_psu_settings.setEnabled(not running and connected)
+        self.btn_psu_settings.setToolTip("Locked while the test runs" if running
+                                         else "Connect the Rigol first" if not connected
+                                         else "Voltage, current, OVP, OCP and failsafe per channel")
+        if self.failsafe.tripped:
             why = self.rearm_blocker()
             self.lbl_rearm.setText("<span style='color:#2e7d32'><b>Ready to re-arm.</b></span>" if why is None
                                    else f"<span style='color:#c62828'>{why}</span>")
@@ -1588,16 +1152,16 @@ class TvacMonitor(QtWidgets.QMainWindow):
         d = self.datalog
         if d.active:
             secs = int(time.time() - d.start_time)
-            self.btn_log.setText("Stop log")
+            self.btn_log.setText("Stop test")
             self.btn_log.setStyleSheet(self.btn_log.styleSheet().replace("#2e7d32", "#c62828"))
-            self.lbl_log.setText(f"<span style='color:#c62828'>&#9679; REC</span>  {d.path.name}   "
+            self.lbl_log.setText(f"<span style='color:#c62828'>&#9679; TEST RUNNING</span>  {d.path.name}   "
                                  f"{secs // 3600:02d}:{secs % 3600 // 60:02d}:{secs % 60:02d}   "
                                  f"{d.rows} samples, every {LOG_PERIOD:g} s")
         else:
-            self.btn_log.setText("Start log")
+            self.btn_log.setText("Start test")
             self.btn_log.setStyleSheet(self.btn_log.styleSheet().replace("#c62828", "#2e7d32"))
-            self.lbl_log.setText(f"Not logging (every {LOG_PERIOD:g} s when started)" if d.path is None
-                                 else f"Last: {d.path.name}")
+            self.lbl_log.setText(f"No test running (logs every {LOG_PERIOD:g} s when started)" if d.path is None
+                                 else f"Last test: {d.path.name}")
 
     #===========================================================
 
@@ -1620,14 +1184,39 @@ class TvacMonitor(QtWidgets.QMainWindow):
     #===========================================================
 
     def closeEvent(self, event):
-        msg = "Stop monitoring and switch all Rigol outputs OFF?"
-        if self.datalog.active:
-            msg += "\nThe running data log will be closed."
-        answer = QtWidgets.QMessageBox.question(self, "Stop TVAC monitor", msg)
-        if answer == QtWidgets.QMessageBox.StandardButton.Yes:
-            event.accept()
-        else:
+        choice = self.ask_close()
+        if choice is None:
             event.ignore()
+            return
+        self.keep_outputs = choice == "keep"
+        event.accept()
+
+    #===========================================================
+
+    def ask_close(self):
+        """'off' = switch all outputs OFF, 'keep' = leave the Rigol as it is, None = do not close.
+        (Separate function so tests can replace it.)"""
+        test = "\n\nThe running test will be stopped and its log closed." if self.datalog.active else ""
+        on = [ch for ch, is_on in self.rigol.cmd.items() if is_on] if self.rigol.connected else []
+        if not on:                                           # nothing ON: a simple question
+            answer = QtWidgets.QMessageBox.question(self, "Close TVAC monitor", "Close the TVAC monitor?" + test)
+            return "off" if answer == QtWidgets.QMessageBox.StandardButton.Yes else None
+
+        outputs = ", ".join(f"CH{ch}" + (" (failsafe)" if ch in self.failsafe.channels else "") for ch in on)
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
+        box.setWindowTitle("Close TVAC monitor")
+        box.setText(f"Rigol outputs ON: {outputs}" + test)
+        box.setInformativeText("Keep ON = the heaters keep running but NOTHING watches the temperature "
+                               "until you start the monitor and connect again (connecting does not "
+                               "switch them off).")
+        off = box.addButton("Switch all OFF and close", QtWidgets.QMessageBox.ButtonRole.DestructiveRole)
+        keep = box.addButton("Keep outputs ON and close", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        cancel = box.addButton("Cancel", QtWidgets.QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel)                         # Enter by mistake does not close
+        box.setEscapeButton(cancel)
+        box.exec()
+        return {off: "off", keep: "keep"}.get(box.clickedButton())
 
     #===========================================================
 
@@ -1635,19 +1224,15 @@ class TvacMonitor(QtWidgets.QMainWindow):
         """Runs after the window closed: log closed, outputs OFF, threads stopped."""
         self.log_timer.stop()
         self.datalog.stop()
-        if self.dp:
-            for ch in RIGOL_CHANNELS:
-                self.rigol_off(ch)
-            time.sleep(3)                                    # let the Rigol loop send OFF
+        self.rigol.shutdown(keep_outputs=self.keep_outputs)
         if self.camera:
             self.camera.stop()
-        if self.gl:
-            self.gl.stop_loop()
+        self.gl.stop()
         log.info("Stopped.")
 
 
 #===========================================================
-#   10. START
+#   START
 #===========================================================
 
 def build():

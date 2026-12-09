@@ -1,0 +1,151 @@
+"""
+Small widgets
+=============
+Coloured tiles, buttons, colours and the alarm sound used by the window.
+"""
+import threading
+
+from pyqtgraph.Qt import QtCore, QtWidgets
+
+try:
+    import winsound                              # Windows: real two-tone beep
+except ImportError:
+    winsound = None                              # other systems: Qt system beep
+
+
+#===========================================================
+#   COLOURS
+#===========================================================
+
+TILE_STYLE = {                     # background, border
+    "normal": ("#e8f5e9", "#43a047"),
+    "warn":   ("#fff3e0", "#fb8c00"),
+    "alarm":  ("#ffebee", "#e53935"),
+    "off":    ("#f2f2f2", "#9e9e9e"),
+}
+
+# 20 distinct colours: each logger channel always keeps the same colour (CH1 = first, ...)
+PALETTE    = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b", "#e377c2", "#17becf",
+              "#bcbd22", "#7f7f7f", "#393b79", "#ad494a", "#637939", "#8c6d31", "#7b4173", "#3182bd",
+              "#e6550d", "#31a354", "#756bb1", "#de2d26"]
+PSU_COLORS = ["#7f7f7f", "#d62728", "#1f77b4", "#2ca02c"]
+
+# plot view choices: seconds shown (None = everything / don't follow)
+VIEW_SPANS = {"Last 5 min": 300, "Last 30 min": 1800, "Last 2 h": 7200, "All": None, "Manual": None}
+
+
+#===========================================================
+#   TILE
+#===========================================================
+
+class Tile(QtWidgets.QFrame):
+    """A coloured box: title, big value, small line under it."""
+
+    def __init__(self, title, color=None, size=20):
+        super().__init__()
+        self.setObjectName("tile")
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(10, 6, 10, 6)
+        lay.setSpacing(0)
+
+        swatch = f"<span style='color:{color}'>&#9632;</span> " if color else ""
+        self.title = QtWidgets.QLabel(f"{swatch}{title}")
+        self.value = QtWidgets.QLabel("---")
+        self.sub = QtWidgets.QLabel("")
+        self.sub.setWordWrap(True)
+
+        f = self.value.font()
+        f.setPointSize(size)
+        f.setBold(True)
+        self.value.setFont(f)
+
+        for w in (self.title, self.value, self.sub):
+            lay.addWidget(w)
+        self.set("---", "off")
+
+    #===========================================================
+
+    def set_title(self, html):
+        self.title.setText(html)
+
+    #===========================================================
+
+    def make_clickable(self, callback, tooltip=""):
+        """Calls callback() when the tile is clicked (hand cursor + tooltip)."""
+        self._on_click = callback
+        self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(tooltip)
+
+    #===========================================================
+
+    def mousePressEvent(self, event):
+        if getattr(self, "_on_click", None) and event.button() == QtCore.Qt.MouseButton.LeftButton:
+            self._on_click()
+        super().mousePressEvent(event)
+
+    #===========================================================
+
+    def set(self, text, state, sub=""):
+        """state: normal (green), warn (orange), alarm (red), off (grey)."""
+        self.value.setText(text)
+        self.sub.setText(sub)
+        self.sub.setVisible(bool(sub))
+        bg, border = TILE_STYLE[state]
+        self.setStyleSheet(f"#tile {{background:{bg}; border:2px solid {border}; border-radius:8px;}}"
+                           f"#tile QLabel {{color:#222; background:transparent; border:none;}}")
+
+
+#===========================================================
+#   BUTTON
+#===========================================================
+
+def button(text, color, height=36):
+    """A coloured push button that turns grey when disabled."""
+    b = QtWidgets.QPushButton(text)
+    b.setMinimumHeight(height)
+    b.setStyleSheet(f"QPushButton {{background:{color}; color:white; font-weight:bold; border-radius:6px;"
+                    f" padding:4px 10px;}} QPushButton:disabled {{background:#c8c8c8; color:#777;}}")
+    return b
+
+
+#===========================================================
+#   ALARM
+#   Beeps every second while active, until silenced.
+#===========================================================
+
+class Alarm:
+
+    def __init__(self):
+        self.active = False
+        self.silenced = False
+
+    #===========================================================
+
+    def set_active(self, active):
+        if active and not self.active:
+            self.silenced = False                # a new alarm always sounds again
+        self.active = active
+
+    #===========================================================
+
+    @property
+    def sounding(self):
+        return self.active and not self.silenced
+
+    #===========================================================
+
+    def tick(self):
+        """Called once a second: one beep if sounding."""
+        if not self.sounding:
+            return
+        if winsound:
+            threading.Thread(target=self._beep, daemon=True).start()
+        else:
+            QtWidgets.QApplication.beep()
+
+    #===========================================================
+
+    @staticmethod
+    def _beep():
+        winsound.Beep(1800, 250)
+        winsound.Beep(1200, 250)

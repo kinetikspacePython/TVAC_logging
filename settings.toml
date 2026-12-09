@@ -25,16 +25,18 @@ ip = "192.168.178.122"
 port = 8023                       # TCP command port of the GL840
 channels = [14, 15, 16, 18, 20]   # thermocouple channels to read and plot
 period_s = 1.0                    # seconds between reads
+rate_window_s = 10.0              # s, the °C/h on each tile is the trend of the readings in this window
 
 [rigol]
 ip = "192.168.178.111"
 name = "PSU 1"
 command_gap_s = 0.15              # s, pause after every command to the Rigol (they never overlap)
-settle_s = 1.5                    # s, pause after connecting before the first command
-channels = [1, 2]                 # supply channels to show
-heater_channels = [1]             # channels that power heaters: switched OFF on a trip, locked when unsafe
-                                  # (all channels in 'channels' get ON/OFF buttons in the window)
+heater_channels = [1]             # failsafe channels at start: switched OFF on a trip, locked when unsafe
+                                  # (Settings ... in the window changes this until the test is started)
 
+# Expected V / I / OVP / OCP per channel. Connect does NOT send these and does not switch anything:
+# it reads what the Rigol has now and warns in the event log if it differs from these values.
+# Settings ... in the window sends new values to the Rigol.
 [rigol.channel_settings.1]
 voltage = 7.48
 ovp = 25.0
@@ -47,8 +49,14 @@ ovp = 25.0
 current = 0.4
 ocp = 0.5
 
+[rigol.channel_settings.3]        # CH3: max 5 V
+voltage = 5.0
+ovp = 5.5
+current = 0.5
+ocp = 0.6
+
 [failsafe]
-t_max = 30.0                      # degC, trip limit (only set here)
+t_max = 30.0                      # degC, trip limit at start (can be changed in the window with Set)
 rearm_margin = 2.0                # degC, re-arm only when all channels are this far below t_max
 warn_margin = 5.0                 # degC, tiles turn orange this close to the limit
 max_data_age_s = 5.0              # s, trip if the GL840 stops answering this long
