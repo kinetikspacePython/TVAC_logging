@@ -14,7 +14,7 @@ import time
 import threading
 import logging as log
 
-from .settings import CAMERA_RETRY, SNAPSHOT_DIR, ev, err
+from ..settings import CAMERA_RETRY, SNAPSHOT_DIR, ev, err
 
 try:
     import cv2                                   # pip install opencv-python

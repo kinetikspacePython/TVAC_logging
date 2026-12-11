@@ -3,7 +3,7 @@ GL840 interface
 ===============
 The part of the monitor that works with the Graphtec GL840 driver (gl840.py):
 connect in the background, change channels, give the latest readings and the
-temperature trend in °C/h.
+temperature change in °C/h (mean of the last minute minus the same minute a chosen time ago).
 
 The driver itself reads the logger every period_s in its own thread and
 reconnects by itself if the network drops; this file only reads the values
@@ -14,7 +14,7 @@ import threading
 
 import numpy as np
 
-from .settings import (GraphtecGL840, GRAPHTEC_IP, GRAPHTEC_PORT, GRAPHTEC_PERIOD, TC_CHANNELS, RATE_WINDOW,
+from ..settings import (GraphtecGL840, GRAPHTEC_IP, GRAPHTEC_PORT, GRAPHTEC_PERIOD, TC_CHANNELS, RATE_WINDOW, RATE_AVERAGE,
                        ev, err)
 
 
@@ -141,26 +141,33 @@ class GraphtecInterface:
     #===========================================================
 
     def rates(self):
-        """{channel: (°C/h or None, seconds of readings used)}: slope of a straight line through the readings
-        of the last rate_window s (least squares, so every reading in the window counts).
-        Just after connecting there is less than the window: then the readings that exist are used."""
+        """{channel: (°C/h or None, seconds between the two averaged minutes)}:
+
+            (mean of the last minute  -  mean of the same minute rate_window earlier) / rate_window
+
+        The minute = rate_average_s in settings.toml (shorter for very short windows: at most half of it).
+        Averaging keeps single noisy readings out. Just after connecting there is less than the window:
+        then the first minute of readings is used as the old one."""
         result = {ch: (None, 0) for ch in TC_CHANNELS}
-        if self._n < 3:
+        if self._n < 2:
             return result
+        avg = min(RATE_AVERAGE, self.rate_window / 2)
         t_all = self._t[:self._n]
-        first = np.searchsorted(t_all, t_all[-1] - self.rate_window)
-        t = t_all[first:] - t_all[-1]                # relative times: better numbers
         for ch in TC_CHANNELS:
-            v = self._v[first:self._n, ch - 1]
+            v = self._v[:self._n, ch - 1]
             ok = ~np.isnan(v)
-            if ok.sum() < 3:
+            if ok.sum() < 2:
                 continue
-            tt, vv = t[ok], v[ok]
-            span = tt[-1] - tt[0]
-            if span < 2:
+            tt, vv = t_all[ok], v[ok]
+            old_end = max(tt[-1] - self.rate_window, tt[0] + avg)     # end of the old minute
+            new = tt >= tt[-1] - avg                                  # the last minute
+            old = (tt >= old_end - avg) & (tt <= old_end)              # the minute one window earlier
+            if not new.any() or not old.any():
                 continue
-            dt = tt - tt.mean()
-            result[ch] = (float((dt * (vv - vv.mean())).sum() / (dt * dt).sum() * 3600), span)
+            span = tt[new].mean() - tt[old].mean()                     # = rate_window once there is enough data
+            if span < 1:
+                continue
+            result[ch] = (float((vv[new].mean() - vv[old].mean()) / span * 3600), span)
         return result
 
     #===========================================================

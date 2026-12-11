@@ -51,6 +51,7 @@ class Tile(QtWidgets.QFrame):
         swatch = f"<span style='color:{color}'>&#9632;</span> " if color else ""
         self.title = QtWidgets.QLabel(f"{swatch}{title}")
         self.value = QtWidgets.QLabel("---")
+        self.title.setWordWrap(True)
         self.sub = QtWidgets.QLabel("")
         self.sub.setWordWrap(True)
 
@@ -70,17 +71,22 @@ class Tile(QtWidgets.QFrame):
 
     #===========================================================
 
-    def make_clickable(self, callback, tooltip=""):
-        """Calls callback() when the tile is clicked (hand cursor + tooltip)."""
+    def make_clickable(self, callback, tooltip="", right_click=None):
+        """Calls callback() on a left click and right_click() on a right click (hand cursor + tooltip)."""
         self._on_click = callback
+        self._on_right_click = right_click
         self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.setToolTip(tooltip)
 
     #===========================================================
 
     def mousePressEvent(self, event):
-        if getattr(self, "_on_click", None) and event.button() == QtCore.Qt.MouseButton.LeftButton:
+        left = event.button() == QtCore.Qt.MouseButton.LeftButton
+        right = event.button() == QtCore.Qt.MouseButton.RightButton
+        if left and getattr(self, "_on_click", None):
             self._on_click()
+        elif right and getattr(self, "_on_right_click", None):
+            self._on_right_click()
         super().mousePressEvent(event)
 
     #===========================================================

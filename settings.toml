@@ -25,7 +25,12 @@ ip = "192.168.178.122"
 port = 8023                       # TCP command port of the GL840
 channels = [14, 15, 16, 18, 20]   # thermocouple channels to read and plot
 period_s = 1.0                    # seconds between reads
-rate_window_s = 10.0              # s, start value of '°C/h over the last' (changeable in the window)
+rate_window_s = 10.0              # s, °C/h = change over this time (start value; changeable in the window)
+rate_average_s = 60.0             # s, °C/h compares the mean of the last minute with the mean of the
+                                  #    same minute rate_window_s earlier
+
+[graphtec.names]                  # thermocouple names; right-click a tile in the window to rename
+# 14 = "bearing inner ring"       (the window writes this block itself when you rename a channel)
 
 [rigol]
 ip = "192.168.178.111"
@@ -73,6 +78,7 @@ panel_width = 320                 # width of the camera panel in pixels
 snapshot_dir = "snapshots"        # relative to this file's folder
 
 [logging]
-data_dir = "."                    # where Start log saves its database; "." = the folder of this settings file
+data_dir = "TVAC_records"         # Start test saves to <data_dir>/TVAC_test_DDMMYYYY/TVAC_test_DDMMYYYY_hhmmss.db
+                                  # (relative = next to this file)
 period_s = 5.0                    # seconds between samples: 1.0 = once a second, 0.5 = twice, 10 = every 10 s
                                   # (or write rate_hz = 2 instead). Faster than [graphtec] period_s just repeats values.

@@ -16,7 +16,7 @@ thread; measure() only reads those stored values (no extra Rigol traffic).
 import time
 import threading
 
-from .settings import (RigolDP832, RIGOL_IP, RIGOL_NAME, RIGOL_CHANNELS, RIGOL_GAP,
+from ..settings import (RigolDP832, RIGOL_IP, RIGOL_NAME, RIGOL_CHANNELS, RIGOL_GAP,
                        RIGOL_SETTINGS, ev, err)
 
 

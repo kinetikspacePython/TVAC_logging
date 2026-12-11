@@ -1,25 +1,25 @@
 """
-TVAC monitor
-============
+TVAC GUI
+========
 Reads thermocouples from a Graphtec GL840, controls a Rigol DP832 power supply,
 switches the failsafe channels off when it gets too hot, beeps, logs data and
 shows a camera picture.
 
 Start it with:
-    py tvac_monitor.py                        # uses settings.toml next to this file
-    py tvac_monitor.py other_settings.toml    # uses another settings file
+    py TVAC_GUI_main.py                        # uses settings.toml next to this file
+    py TVAC_GUI_main.py other_settings.toml    # uses another settings file
 
 Everything you may want to change (IPs, channels, limits, camera, driver folders)
 is in settings.toml, not in the code.
 
-This file is only the window. The work is done in the tvac folder:
-    tvac/settings.py   settings.toml, driver repos, constants, logging
-    tvac/graphtec.py   GL840: connect, channels, readings
-    tvac/rigol.py      Rigol: connect, one command at a time, ON/OFF, PSU settings
-    tvac/failsafe.py   all safety rules (trip, re-arm, heater lock)
-    tvac/camera.py     USB camera or camera_server.py stream
-    tvac/datalog.py    SQLite test log
-    tvac/widgets.py    tiles, buttons, colours, alarm sound
+This file is only the window. The work is done in the tvac_gui folder:
+    settings.py                      settings.toml, driver repos, constants, channel names, logging
+    failsafe.py                      all safety rules (trip, re-arm, heater lock)
+    datalog.py                       SQLite test records in TVAC_records/
+    widgets.py                       tiles, buttons, number boxes, colours, alarm sound
+    devices/graphtec_interface.py    GL840: connect, channels, readings, °C/h
+    devices/rigol_interface.py       Rigol: connect, one command at a time, ON/OFF, PSU settings
+    devices/camera_interface.py      USB camera or camera_server.py stream
 
 How this file is organised (top to bottom):
     Layout          build the window
@@ -38,16 +38,16 @@ import logging as log
 import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
-from tvac.settings import (SETTINGS_FILE, DRIVER_VERSIONS, TC_CHANNELS, LOGGER_CHANNELS, GRAPHTEC_IP,
+from tvac_gui.settings import (SETTINGS_FILE, DRIVER_VERSIONS, TC_CHANNELS, LOGGER_CHANNELS, GRAPHTEC_IP,
                            RIGOL_IP, RIGOL_CHANNELS, RIGOL_LIMITS, T_MAX, MAX_DATA_AGE, CAMERA_SOURCE,
                            CAMERA_FPS, CAMERA_RETRY, CAMERA_WIDTH, DATA_DIR, LOG_PERIOD, RATE_WINDOW,
-                           ev, gui_log_queue, err)
-from tvac.graphtec import GraphtecInterface, MAX_RATE_WINDOW
-from tvac.rigol import RigolInterface
-from tvac.failsafe import Failsafe
-from tvac.camera import Camera, cv2
-from tvac.datalog import DataLog
-from tvac.widgets import Tile, button, NumberBox, Alarm, PALETTE, PSU_COLORS, VIEW_SPANS
+                           TC_NAMES, save_tc_names, ev, gui_log_queue, err)
+from tvac_gui.devices.graphtec_interface import GraphtecInterface, MAX_RATE_WINDOW
+from tvac_gui.devices.rigol_interface import RigolInterface
+from tvac_gui.failsafe import Failsafe
+from tvac_gui.devices.camera_interface import Camera, cv2
+from tvac_gui.datalog import DataLog, todays_databases, describe
+from tvac_gui.widgets import Tile, button, NumberBox, Alarm, PALETTE, PSU_COLORS, VIEW_SPANS
 
 
 UNITS = {"s": 1, "min": 60, "h": 3600}                       # units of the °C/h window
@@ -73,7 +73,7 @@ class TvacMonitor(QtWidgets.QMainWindow):
         self.pdata = {ch: [] for ch in RIGOL_CHANNELS}
         self.tc_shown = {ch: True for ch in TC_CHANNELS}     # click a thermocouple tile to hide/show its line
         self.last_state = {ch: None for ch in TC_CHANNELS}
-        self.last_rates = {}                                 # °C/h per channel (tvac/graphtec.py)
+        self.last_rates = {}                                 # °C/h per channel (tvac_gui/devices/graphtec_interface.py)
         self.keep_outputs = False                            # chosen when closing the window
         self.flash = False
         self.colors = {ch: QtGui.QColor(PALETTE[(ch - 1) % len(PALETTE)]) for ch in LOGGER_CHANNELS}
@@ -220,8 +220,9 @@ class TvacMonitor(QtWidgets.QMainWindow):
         self.rate_unit = QtWidgets.QComboBox()
         self.rate_unit.addItems(list(UNITS))
         self.rate_unit.setCurrentText(unit)
-        tip = ("°C/h on the tiles = trend of the readings in this time (2 s to 24 h).\n"
-               "Longer = calmer, shorter = reacts faster. Display only: can be changed during a test.")
+        tip = ("°C/h on the tiles = (mean of the last minute - mean of the same minute this long ago) / this time.\n"
+               "E.g. 5 h: +0.1 °C/h means the sensor changed 0.5 °C in the last 5 h.\n"
+               "2 s to 24 h. Display only: can be changed during a test.")
         for w in (self.rate_value, self.rate_unit):
             w.setToolTip(tip)
         self.rate_value.valueChanged.connect(lambda _: self.set_rate_window())
@@ -253,14 +254,32 @@ class TvacMonitor(QtWidgets.QMainWindow):
         self.tc_tiles = {}
 
         for i, ch in enumerate(TC_CHANNELS):
-            self.tc_tiles[ch] = Tile(f"CH{ch}", self.colors[ch].name(), size=18)
+            self.tc_tiles[ch] = Tile("", size=18)
             self.tc_tiles[ch].make_clickable(lambda c=ch: self.toggle_thermocouple(c),
-                                             "Click to hide / show this channel in the plot")
+                                             "Left click: hide / show in the plot\nRight click: rename",
+                                             right_click=lambda c=ch: self.rename_channel(c))
             self.tc_grid.addWidget(self.tc_tiles[ch], i // 3, i % 3)
+        self.update_tc_titles()
 
         row = (len(TC_CHANNELS) + 2) // 3
         self.tc_grid.addWidget(self.tile_max, row, 0)
         self.tc_grid.addWidget(self.tile_age, row, 1)
+
+    #===========================================================
+
+    def tc_label(self, ch):
+        """'CH14' or 'CH14 bearing inner' (plain text, for the legend and messages)."""
+        name = TC_NAMES.get(ch, "")
+        return f"CH{ch} {name}" if name else f"CH{ch}"
+
+    #===========================================================
+
+    def update_tc_titles(self):
+        """Tile titles: colour square, channel, name in bold."""
+        for ch, tile in self.tc_tiles.items():
+            name = TC_NAMES.get(ch, "")
+            tile.set_title(f"<span style='color:{self.colors[ch].name()}'>&#9632;</span> CH{ch}"
+                           + (f"  <b>{name.replace('<', '&lt;')}</b>" if name else ""))
 
     #===========================================================
 
@@ -386,7 +405,7 @@ class TvacMonitor(QtWidgets.QMainWindow):
 
     def _add_curve(self, ch):
         """One temperature line. Clicking its legend entry also hides/shows it."""
-        self.tcurves[ch] = self.tplot.plot(pen=pg.mkPen(self.colors[ch], width=2), name=f"CH{ch}")
+        self.tcurves[ch] = self.tplot.plot(pen=pg.mkPen(self.colors[ch], width=2), name=self.tc_label(ch))
         self.tcurves[ch].visibleChanged.connect(lambda c=ch: self.line_visibility_changed(c))
 
     #===========================================================
@@ -580,7 +599,7 @@ class TvacMonitor(QtWidgets.QMainWindow):
 
     #===========================================================
     #   SAFETY
-    #   The rules are in tvac/failsafe.py; here they are applied
+    #   The rules are in tvac_gui/failsafe.py; here they are applied
     #   to the real Rigol outputs.
     #===========================================================
 
@@ -707,14 +726,22 @@ class TvacMonitor(QtWidgets.QMainWindow):
         dlg = QtWidgets.QDialog(self)
         dlg.setWindowTitle("Select thermocouple channels")
         lay = QtWidgets.QVBoxLayout(dlg)
-        lay.addWidget(QtWidgets.QLabel("Channels to read, show, log and watch with the failsafe:"))
+        lay.addWidget(QtWidgets.QLabel("Tick the channels to read, show, log and watch with the failsafe.\n"
+                                       "The names are optional (e.g. 'bearing inner ring')."))
 
         grid = QtWidgets.QGridLayout()
-        boxes = {}
+        grid.setHorizontalSpacing(8)
+        boxes, name_fields = {}, {}
         for ch in LOGGER_CHANNELS:
             boxes[ch] = QtWidgets.QCheckBox(f"CH{ch}")
             boxes[ch].setChecked(ch in TC_CHANNELS)
-            grid.addWidget(boxes[ch], (ch - 1) // 5, (ch - 1) % 5)
+            name_fields[ch] = QtWidgets.QLineEdit(TC_NAMES.get(ch, ""))
+            name_fields[ch].setPlaceholderText("name")
+            name_fields[ch].setMinimumWidth(170)
+            row, col = (ch - 1) % 10, 3 * ((ch - 1) // 10)       # CH1-10 left, CH11-20 right
+            grid.addWidget(boxes[ch], row, col)
+            grid.addWidget(name_fields[ch], row, col + 1)
+        grid.setColumnMinimumWidth(2, 20)
         lay.addLayout(grid)
 
         quick = QtWidgets.QHBoxLayout()
@@ -732,6 +759,7 @@ class TvacMonitor(QtWidgets.QMainWindow):
         if not chosen:
             QtWidgets.QMessageBox.warning(self, "Channels", "Select at least one channel.")
             return
+        self.set_names({ch: f.text().strip() for ch, f in name_fields.items()})
         self.apply_channels(chosen)
 
     #===========================================================
@@ -754,17 +782,61 @@ class TvacMonitor(QtWidgets.QMainWindow):
             self.tdata[ch] = [float("nan")] * len(self.times)
             self.tc_shown[ch] = True
 
-        # legend in channel order
-        legend = self.tplot.plotItem.legend
-        legend.clear()
-        for ch in sorted(self.tcurves):
-            legend.addItem(self.tcurves[ch], f"CH{ch}")
+        self.refresh_legend()
 
         self.last_state = {ch: self.last_state.get(ch) for ch in chosen}
         self._fill_thermocouple_grid()
         ev.info(f"Thermocouple channels changed to {', '.join(f'CH{c}' for c in chosen)}"
                 + (f"  (added {added})" if added else "") + (f"  (removed {removed})" if removed else ""))
         self.tick()
+
+    #===========================================================
+
+    def refresh_legend(self):
+        """Legend in channel order, with the names."""
+        legend = self.tplot.plotItem.legend
+        legend.clear()
+        for ch in sorted(self.tcurves):
+            legend.addItem(self.tcurves[ch], self.tc_label(ch))
+
+    #===========================================================
+
+    def rename_channel(self, ch):
+        """Right click on a tile: give the channel a name (also during a test; the rename is logged)."""
+        name = self.ask_text(f"Rename CH{ch}", f"Name for CH{ch} (empty = no name):", TC_NAMES.get(ch, ""))
+        if name is not None:
+            self.set_names({ch: name})
+
+    #===========================================================
+
+    def ask_text(self, title, label, text):
+        """Text input dialog; None = Cancel. (Separate function so tests can replace it.)"""
+        new, ok = QtWidgets.QInputDialog.getText(self, title, label, text=text)
+        return new.strip() if ok else None
+
+    #===========================================================
+
+    def set_names(self, names):
+        """Changes channel names {ch: name}, saves them to channel_names.toml and logs each change."""
+        changed = False
+        for ch, name in names.items():
+            old = TC_NAMES.get(ch, "")
+            if name == old:
+                continue
+            TC_NAMES[ch] = name
+            ev.info(f"CH{ch} renamed: '{old}' -> '{name}'" if old else f"CH{ch} named '{name}'")
+            changed = True
+        if not changed:
+            return
+        self.datalog.update_names(TC_NAMES)
+        try:
+            save_tc_names()
+        except OSError as e:
+            ev.warning(f"Names not saved to file: {err(e)}")
+        self.update_tc_titles()
+        for ch, curve in self.tcurves.items():
+            curve.opts["name"] = self.tc_label(ch)
+        self.refresh_legend()
 
     #===========================================================
 
@@ -948,20 +1020,45 @@ class TvacMonitor(QtWidgets.QMainWindow):
                    "  - all data is logged\n"
                    "  - thermocouple channels cannot be added or removed\n"
                    "  - power supply settings and failsafe channels cannot be changed\n\n"
-                   f"Thermocouples: {', '.join(f'CH{c}' for c in TC_CHANNELS)}\n"
+                   f"Thermocouples: {', '.join(self.tc_label(c) for c in TC_CHANNELS)}\n"
                    f"Trip limit: {self.failsafe.limit:.1f} °C\n"
                    f"Power supply:\n{psu}")
-            answer = QtWidgets.QMessageBox.question(self, "Start test", msg)
-            if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+            existing = todays_databases()
+            choice = self.ask_start(msg, existing[-1] if existing else None)
+            if choice is None:
                 return
             try:
-                self.datalog.start(self.failsafe.limit, self.rigol.settings, self.failsafe.channels)
+                self.datalog.start(self.failsafe.limit, self.rigol.settings, self.failsafe.channels, TC_NAMES,
+                                   append_to=existing[-1] if choice == "append" else None)
                 ev.info("Test started: thermocouple channels, power supply settings and failsafe channels locked")
                 self.log_sample()                            # first sample right away
                 self.log_timer.start(int(LOG_PERIOD * 1000))
             except (OSError, sqlite3.Error) as e:
                 ev.error(f"Cannot start the test log in {DATA_DIR}: {err(e)}")
         self.tick()                                          # banner and locked buttons update at once
+
+    #===========================================================
+
+    def ask_start(self, msg, existing):
+        """'new' = new database, 'append' = add to `existing` (today's newest), None = do not start.
+        (Separate function so tests can replace it.)"""
+        if existing is None:
+            answer = QtWidgets.QMessageBox.question(self, "Start test", msg)
+            return "new" if answer == QtWidgets.QMessageBox.StandardButton.Yes else None
+
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Icon.Question)
+        box.setWindowTitle("Start test")
+        box.setText(msg)
+        box.setInformativeText(f"Today's folder already has a database:\n{describe(existing)}\n\n"
+                               f"Add this test to it, or start a new database?")
+        append = box.addButton("Add to this database", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        new = box.addButton("New database", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        cancel = box.addButton("Cancel", QtWidgets.QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(append)
+        box.setEscapeButton(cancel)
+        box.exec()
+        return {append: "append", new: "new"}.get(box.clickedButton())
 
     #===========================================================
 
@@ -1084,7 +1181,7 @@ class TvacMonitor(QtWidgets.QMainWindow):
     #===========================================================
 
     def update_tc_tile(self, ch, v):
-        """One thermocouple tile: value, trend in °C/h, and a note. Hidden from the plot = grey, but the
+        """One thermocouple tile: value, change in °C/h (tvac_gui/devices/graphtec_interface.py), and a note. Hidden from the plot = grey, but the
         value is still shown (and it still turns red above the limit: the failsafe watches it anyway)."""
         tile = self.tc_tiles[ch]
         shown = self.tc_shown[ch]
@@ -1177,7 +1274,8 @@ class TvacMonitor(QtWidgets.QMainWindow):
             secs = int(time.time() - d.start_time)
             self.btn_log.setText("Stop test")
             self.btn_log.setStyleSheet(self.btn_log.styleSheet().replace("#2e7d32", "#c62828"))
-            self.lbl_log.setText(f"<span style='color:#c62828'>&#9679; TEST RUNNING</span>  {d.path.name}   "
+            self.lbl_log.setText(f"<span style='color:#c62828'>&#9679; TEST {d.test_no} RUNNING</span>  "
+                                 f"{d.path.parent.name}/{d.path.name}   "
                                  f"{secs // 3600:02d}:{secs % 3600 // 60:02d}:{secs % 60:02d}   "
                                  f"{d.rows} samples, every {LOG_PERIOD:g} s")
         else:

@@ -1,0 +1,12 @@
+"""
+TVAC GUI building blocks. Start the GUI with TVAC_GUI_main.py, not from here.
+
+    settings.py                      settings.toml, driver repos (git check), constants, channel names, logging
+    failsafe.py                      all safety rules (trip, re-arm, when a heater may go ON), no window code
+    datalog.py                       SQLite test records: TVAC_records/TVAC_test_DDMMYYYY/TVAC_test_DDMMYYYY_hhmmss.db
+    widgets.py                       tiles, buttons, number boxes, colours, alarm sound
+    devices/                         one file per instrument
+        graphtec_interface.py        GL840: connect, channels, readings, °C/h
+        rigol_interface.py           Rigol DP832: connect, one command at a time, ON/OFF, PSU settings, measurements
+        camera_interface.py          USB camera or camera_server.py stream, snapshots
+"""

@@ -21,11 +21,11 @@ from pathlib import Path
 
 #===========================================================
 #   1. SETTINGS FILE
-#   Default: settings.toml next to tvac_monitor.py.
-#   Another one:  py tvac_monitor.py other_settings.toml
+#   Default: settings.toml next to TVAC_GUI_main.py.
+#   Another one:  py TVAC_GUI_main.py other_settings.toml
 #===========================================================
 
-ROOT = Path(__file__).resolve().parent.parent           # folder that holds tvac_monitor.py
+ROOT = Path(__file__).resolve().parent.parent           # folder that holds TVAC_GUI_main.py
 
 _args = [a for a in sys.argv[1:] if a.endswith(".toml")]
 SETTINGS_FILE = Path(_args[0]) if _args else ROOT / "settings.toml"
@@ -153,8 +153,8 @@ try:
 except ModuleNotFoundError as e:
     sys.exit(f"Cannot import driver '{e.name}'. Check the folders in [repos] of {SETTINGS_FILE}.")
 
-from gl840 import GraphtecGL840                          # noqa: E402  (used by graphtec.py)
-from rigol_dp832 import RigolDP832                       # noqa: E402  (used by rigol.py)
+from gl840 import GraphtecGL840                          # noqa: E402  (used by devices/graphtec_interface.py)
+from rigol_dp832 import RigolDP832                       # noqa: E402  (used by devices/rigol_interface.py)
 
 
 #===========================================================
@@ -172,7 +172,13 @@ GRAPHTEC_IP     = cfg["graphtec"]["ip"]
 GRAPHTEC_PORT   = cfg["graphtec"].get("port", 8023)
 GRAPHTEC_PERIOD = cfg["graphtec"].get("period_s", 1.0)
 TC_CHANNELS     = list(cfg["graphtec"]["channels"])      # one list object, changed in place by Select channels
-RATE_WINDOW     = cfg["graphtec"].get("rate_window_s", 10.0)  # s of readings used for the °C/h on the tiles
+RATE_WINDOW     = cfg["graphtec"].get("rate_window_s", 10.0)  # s: °C/h = change over this time
+RATE_AVERAGE    = cfg["graphtec"].get("rate_average_s", 60.0) # s: both ends of that change are averaged over this
+
+# Thermocouple names (e.g. "bearing inner ring"): [graphtec.names] in settings.toml.
+# Renaming in the window writes them back there (only that block of the file changes).
+TC_NAMES        = {int(ch): str(n) for ch, n in cfg["graphtec"].get("names", {}).items()}
+_OLD_NAMES_FILE = BASE_DIR / "channel_names.toml"            # earlier versions kept the names there
 LOGGER_CHANNELS = range(1, 21)                           # the GL840 has CH1 .. CH20
 
 # Rigol power supply
@@ -250,6 +256,72 @@ rootLogger.addHandler(GuiLogHandler())
 log.info(f"Settings: {SETTINGS_FILE.resolve()}")
 log.info(f"GL840 driver: {Path(gl840.__file__).resolve()}  [{DRIVER_VERSIONS['graphtec']}]")
 log.info(f"Rigol driver: {Path(rigol_dp832.__file__).resolve()}  [{DRIVER_VERSIONS['rigol']}]")
+
+
+#===========================================================
+
+def _toml_string(text):
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def save_tc_names():
+    """Writes TC_NAMES into the [graphtec.names] block of the settings file. Nothing else in the file
+    changes (comments included); the file is only replaced if the result reads back correctly."""
+    original = SETTINGS_FILE.read_text(encoding="utf-8")
+    before = tomllib.loads(original)                        # the file as it is now (it may have been edited)
+    lines = original.splitlines()
+    block = ["[graphtec.names]                  # thermocouple names; right-click a tile in the window to rename"]
+    block += [f"{ch} = {_toml_string(TC_NAMES[ch])}" for ch in sorted(TC_NAMES) if TC_NAMES[ch]]
+
+    def is_header(line):
+        return line.lstrip().startswith("[")
+
+    def header_name(line):
+        return line.strip().lstrip("[").split("]")[0].strip()
+
+    start = next((i for i, l in enumerate(lines) if is_header(l) and header_name(l) == "graphtec.names"), None)
+    if start is not None:                                   # replace the existing block
+        end = next((i for i in range(start + 1, len(lines)) if is_header(lines[i])), len(lines))
+        while end > start + 1 and (not lines[end - 1].strip() or lines[end - 1].lstrip().startswith("#")):
+            end -= 1                                        # keep comments that belong to the next section
+        lines[start:end] = block
+    else:                                                   # new block at the end of [graphtec]
+        g = next(i for i, l in enumerate(lines) if is_header(l) and header_name(l) == "graphtec")
+        end = next((i for i in range(g + 1, len(lines)) if is_header(lines[i])), len(lines))
+        for i in range(g + 1, end):                         # an inline  names = { ... }  line would clash
+            if lines[i].split("#")[0].replace(" ", "").startswith("names={"):
+                lines[i] = "# " + lines[i] + "   (moved to [graphtec.names])"
+        while end > g + 1 and (not lines[end - 1].strip() or lines[end - 1].lstrip().startswith("#")):
+            end -= 1
+        lines[end:end] = ["", *block]
+
+    text = "\n".join(lines) + "\n"
+    new = tomllib.loads(text)                               # must still be valid and say the same as before
+    if {int(k): v for k, v in new["graphtec"].get("names", {}).items()} != {c: n for c, n in TC_NAMES.items() if n}:
+        raise ValueError("names did not read back correctly")
+    def without_names(c):
+        return {**c, "graphtec": {k: v for k, v in c["graphtec"].items() if k != "names"}}
+    if without_names(new) != without_names(before):
+        raise ValueError("other settings would change")
+    tmp = SETTINGS_FILE.with_name(SETTINGS_FILE.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, SETTINGS_FILE)
+
+
+#===========================================================
+#   Names from older versions (channel_names.toml): move them into settings.toml once
+
+if _OLD_NAMES_FILE.exists():
+    try:
+        with open(_OLD_NAMES_FILE, "rb") as f:
+            _old = {int(ch): str(n) for ch, n in tomllib.load(f).items()}
+        for _ch, _n in _old.items():
+            TC_NAMES.setdefault(_ch, _n)                    # a name already in settings.toml wins
+        save_tc_names()
+        _OLD_NAMES_FILE.rename(_OLD_NAMES_FILE.with_name("channel_names_old.toml.bak"))
+        print(f"Channel names moved from {_OLD_NAMES_FILE.name} into {SETTINGS_FILE.name}.")
+    except (OSError, ValueError, tomllib.TOMLDecodeError) as e:
+        print(f"Could not move the names from {_OLD_NAMES_FILE.name}: {e}")
 
 
 #===========================================================
