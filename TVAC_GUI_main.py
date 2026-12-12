@@ -1186,7 +1186,7 @@ class TvacMonitor(QtWidgets.QMainWindow):
         tile = self.tc_tiles[ch]
         shown = self.tc_shown[ch]
         rate, span = self.last_rates.get(ch, (None, 0))
-        trend = f"{round(rate, 1) + 0.0:+.1f} °C/h" if rate is not None else "- °C/h"   # + 0.0: no "-0.0"
+        trend = f"{round(rate, 3) + 0.0:+.3f} °C/h" if rate is not None else "- °C/h"   # + 0.0: no "-0.000"
         if rate is not None and span < 0.9 * self.gl.rate_window:          # window not full yet
             trend += f" (last {self.duration_text(span)})"
         hidden = "hidden from plot (click to show)"
