@@ -58,6 +58,8 @@ class UnistatInterface:
         self.expected = None                     # control state the GUI last commanded (None = nothing to check)
         self.expected_since = 0.0
         self.mismatch_reported = False
+        self.unknown_since_connect = False       # True until a real ON/OFF change has been seen since connecting
+        self.min_off = UNISTAT_MIN_OFF
 
     #===========================================================
 
@@ -152,8 +154,10 @@ class UnistatInterface:
             # from now (the safe side: a stage waits min_off_s before switching it ON)
             self.control, self.changed_at = on, now
             self.compressor_seen_on = now
+            self.unknown_since_connect = not on
         elif on is not None and on != self.control and now >= self._trust_readings_at:
             self.control, self.changed_at = on, now              # changed on the Unistat panel
+            self.unknown_since_connect = False
         if values.get("compressor_on"):
             self.compressor_seen_on = now
         return values, self.driver.data_age()
@@ -228,6 +232,7 @@ class UnistatInterface:
             self.driver.set_control(on)
             self.control, self.changed_at = on, time.time()
             self.expected, self.expected_since, self.mismatch_reported = on, self.changed_at, False
+            self.unknown_since_connect = False
             self._trust_readings_at = self.changed_at + 2 * UNISTAT_PERIOD + 3   # until a full read after the write
         except Exception as e:
             (ev.error if on else ev.critical)(f"Unistat temperature control {word} ({why}) FAILED: {err(e)}"
@@ -294,11 +299,16 @@ class UnistatInterface:
 
     #===========================================================
 
-    def request_on(self, setpoint, why, tag="stage"):
+    def request_on(self, setpoint, why, tag="stage", force=False):
         """Setpoint at once; temperature control ON at once or, if it went OFF less than min_off_s ago,
-        when that time is over. A waiting OFF is cancelled (control simply stays ON)."""
+        when that time is over. force=True: the operator chose to start it now anyway.
+        A waiting OFF is cancelled (control simply stays ON)."""
         self.pending = None
         left = self.wait_left(True)
+        if force and left > 0:
+            ev.warning(f"Unistat temperature control ON now ({why}): operator chose not to wait the last "
+                       f"{left:.0f} s of the compressor minimum OFF time")
+            left = 0
         if left <= 0:
             self.in_background(tag, ("set_setpoint", setpoint, why), ("set_control", True, why))
             return

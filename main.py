@@ -31,7 +31,7 @@ How this file is organised (top to bottom):
     Connections     Connect / Disconnect buttons
     Safety          heaters on/off, failsafe check and trip
     Buttons         operator actions and dialogs
-    Test            start / stop, test settings file, stages
+    Test            load a test file, start / stop, stages
     Every second    tick(): read, failsafe, stages, update the window
     Closing         confirm, switch everything off
 """
@@ -163,7 +163,13 @@ class TvacMonitor(QtWidgets.QMainWindow):
         self.btn_log = button("Start test", "#2e7d32", 32)
         self.btn_log.setMinimumWidth(120)
         self.btn_log.clicked.connect(self.toggle_test)
+        self.btn_load = button("Load test file", "#1565c0", 32)
+        self.btn_load.setMinimumWidth(130)
+        self.btn_load.setToolTip("Load a test settings file: its channels, names, trip limits and power supply "
+                                 "settings are shown in the window. Start test then runs its stages.")
+        self.btn_load.clicked.connect(self.load_or_unload)
         self.lbl_log = QtWidgets.QLabel("No test running")
+        bar.addWidget(self.btn_load)
         bar.addWidget(self.btn_log)
         bar.addWidget(self.lbl_log)
         bar.addStretch(1)
@@ -899,6 +905,10 @@ class TvacMonitor(QtWidgets.QMainWindow):
         if self.datalog.active:
             QtWidgets.QMessageBox.information(self, "Channels", "Stop the test before changing channels.")
             return
+        if self.plan is not None:
+            QtWidgets.QMessageBox.information(self, "Channels", "The channels come from the loaded test file: "
+                                                                "unload it first.")
+            return
 
         dlg = QtWidgets.QDialog(self)
         dlg.setWindowTitle("Select thermocouple channels")
@@ -1023,6 +1033,10 @@ class TvacMonitor(QtWidgets.QMainWindow):
         """Edit outputs pressed: V / I / OVP / OCP and failsafe per channel. Applied only after OK + Yes."""
         if self.datalog.active:
             QtWidgets.QMessageBox.information(self, "Power supply", "Stop the test before changing the power supply.")
+            return
+        if self.plan is not None:
+            QtWidgets.QMessageBox.information(self, "Power supply", "The power supply settings come from the loaded "
+                                                                    "test file: unload it first.")
             return
         if not self.rigol.connected:
             QtWidgets.QMessageBox.information(self, "Power supply", "Connect the Rigol first: the settings are "
@@ -1216,29 +1230,25 @@ class TvacMonitor(QtWidgets.QMainWindow):
     #===========================================================
 
     def start_test(self):
-        mode = self.ask_start_mode()
-        if mode is None:
-            return
-        plan = None
-        if mode == "file":
-            path = self.ask_plan_path()
-            if not path:
-                return
-            try:
-                plan = load_plan(path)
-            except PlanError as e:
-                ev.warning(f"Test settings file not loaded: {e}")
-                QtWidgets.QMessageBox.warning(self, "Test settings file", str(e))
-                return
+        """Start test: runs the loaded test file's stages, or (no file loaded) a test that only logs."""
+        plan = self.plan
+        force_unistat = False
+        if plan is not None:
             why = self.plan_blocker(plan)
             if why:
                 ev.warning(f"Test \"{plan.name}\" not started: {why}")
                 QtWidgets.QMessageBox.warning(self, "Cannot start this test", why)
                 return
             msg = ("Start this test?\n\n" + plan.summary() + "\n\n"
-                   "On Start the channels, names, power supply settings and trip limits above are applied, "
-                   "logging starts and stage 1 begins. Until the test ends, channels and power supply "
+                   "Logging starts and stage 1 begins. Until the test ends, channels and power supply "
                    "settings are locked and the heater outputs are run by the stages.")
+            first = plan.stages[0]
+            left = self.unistat.wait_left(True) if first.setpoint is not None else 0
+            if left > 0:
+                choice = self.ask_compressor(left)
+                if choice is None:
+                    return
+                force_unistat = choice == "now"
         else:
             if not self.failsafe.limits_set:
                 QtWidgets.QMessageBox.information(
@@ -1249,21 +1259,20 @@ class TvacMonitor(QtWidgets.QMainWindow):
                             + (f", OCP {s['ocp']:g} A" if "ocp" in s else "")
                             + ("   (failsafe)" if ch in self.failsafe.channels else "")
                             for ch, s in self.rigol.settings.items()) or "      (Rigol not connected)"
-            msg = ("Start the test (no test settings file, no stages)?\n\n"
+            msg = ("Start the test without a test file (no stages)?\n\n"
                    "While the test runs:\n"
                    "  - all data is logged\n"
                    "  - thermocouple channels cannot be added or removed\n"
                    "  - power supply settings and failsafe channels cannot be changed\n\n"
                    f"Thermocouples: {', '.join(self.tc_label(c) for c in TC_CHANNELS)}\n"
                    f"Trip limits: {self.failsafe.limit_low:.1f} … {self.failsafe.limit:.1f} °C\n"
-                   f"Power supply:\n{psu}")
+                   f"Power supply:\n{psu}\n\n"
+                   "(To run stages, press Load test file first.)")
 
         existing = todays_databases()
         choice = self.ask_start(msg, existing[-1] if existing else None)
         if choice is None:
             return
-        if plan:
-            self.apply_plan(plan)
         try:
             self.datalog.start((self.failsafe.limit_low, self.failsafe.limit), self.rigol.settings,
                                self.failsafe.channels, TC_NAMES,
@@ -1274,31 +1283,39 @@ class TvacMonitor(QtWidgets.QMainWindow):
         ev.info("Test started: thermocouple channels, power supply settings and failsafe channels locked")
         self.ended_text = ""
         if plan:
-            self.plan, self.runner = plan, StageRunner(plan)
+            self.runner = StageRunner(plan)
             ev.info(f"Test \"{plan.name}\" from {plan.path.name}: {len(plan.stages)} stage(s)")
-            self.enter_stage(0)
+            self.enter_stage(0, force_unistat)
         self.log_sample()                                    # first sample right away
         self.log_timer.start(int(LOG_PERIOD * 1000))
 
     #===========================================================
 
-    def ask_start_mode(self):
-        """'file' = load a test settings file, 'manual' = start without one, None = cancel.
-        (Separate function so tests can replace it.)"""
+    def ask_compressor(self, left):
+        """The Unistat may not have stood still long enough. 'now' = switch it ON anyway, 'wait' = start the
+        test and switch it ON when the time is over, None = do not start. (Separate function for tests.)"""
+        minimum = self.unistat.min_off
+        if self.unistat.unknown_since_connect:
+            why = (f"The Unistat was connected only {minimum - left:.0f} s ago. Its status cannot tell how long "
+                   f"the compressor has been standing still, and it should stand still for at least "
+                   f"{minimum:.0f} s before it starts again.")
+        else:
+            why = (f"The Unistat compressor stopped only {minimum - left:.0f} s ago. It should stand still for "
+                   f"at least {minimum:.0f} s before it starts again.")
         box = QtWidgets.QMessageBox(self)
-        box.setIcon(QtWidgets.QMessageBox.Icon.Question)
-        box.setWindowTitle("Start test")
-        box.setText("Start a test from a test settings file?")
-        box.setInformativeText("A test settings file sets the channels, names, power supply, trip limits and "
-                               "the stages (heater power, Unistat temperature, until when).\n\n"
-                               "Without a file the test only logs; you switch the outputs yourself.")
-        load = box.addButton("Load test settings file ...", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
-        manual = box.addButton("Start without a file", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
+        box.setWindowTitle("Start the compressor?")
+        box.setText(why)
+        box.setInformativeText(f"Start the compressor now anyway, or start the test and let the Unistat start "
+                               f"by itself in {left:.0f} s? (The heater starts now in both cases.)\n\n"
+                               f"Only start now if you know it has been off long enough.")
+        now = box.addButton("Start compressor now", QtWidgets.QMessageBox.ButtonRole.DestructiveRole)
+        wait = box.addButton(f"Wait {left:.0f} s", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
         cancel = box.addButton("Cancel", QtWidgets.QMessageBox.ButtonRole.RejectRole)
-        box.setDefaultButton(load)
+        box.setDefaultButton(wait)
         box.setEscapeButton(cancel)
         box.exec()
-        return {load: "file", manual: "manual"}.get(box.clickedButton())
+        return {now: "now", wait: "wait"}.get(box.clickedButton())
 
     #===========================================================
 
@@ -1307,6 +1324,43 @@ class TvacMonitor(QtWidgets.QMainWindow):
         path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Test settings file", str(SETTINGS_FILE.parent),
                                                         "Test settings (*.toml);;All files (*)")
         return path or None
+
+    #===========================================================
+
+    def load_or_unload(self):
+        if self.datalog.active:
+            return
+        if self.plan is not None:
+            ev.info(f"Test file {self.plan.path.name} unloaded (the settings it applied stay as they are)")
+            self.plan = None
+            self.tick()
+            return
+        path = self.ask_plan_path()
+        if not path:
+            return
+        try:
+            plan = load_plan(path)
+        except PlanError as e:
+            ev.warning(f"Test settings file not loaded: {e}")
+            QtWidgets.QMessageBox.warning(self, "Test settings file", str(e))
+            return
+        if (plan.rigol or plan.failsafe_channels) and not self.rigol.connected:
+            QtWidgets.QMessageBox.warning(self, "Load test file",
+                                          "Connect the Rigol first: the file's power supply settings are sent "
+                                          "to it when the file is loaded.")
+            return
+        answer = QtWidgets.QMessageBox.question(
+            self, "Load test file", "Load this test file?\n\n" + plan.summary() + "\n\n"
+            "The channels, names, trip limits and power supply settings are applied now, so you can check "
+            "them in the window. The heater outputs go OFF; nothing is switched ON and the Unistat is not "
+            "touched. Press Start test to run the stages.")
+        if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+        self.apply_plan(plan)
+        self.plan = plan
+        ev.info(f"Test file {plan.path.name} loaded: \"{plan.name}\", {len(plan.stages)} stage(s). "
+                f"Channels and power supply settings locked until you unload it.")
+        self.tick()
 
     #===========================================================
 
@@ -1357,15 +1411,15 @@ class TvacMonitor(QtWidgets.QMainWindow):
 
     #===========================================================
 
-    def enter_stage(self, index):
+    def enter_stage(self, index, force_unistat=False):
         self.runner.start_stage(index)
         st = self.runner.stage
         ev.info(f"STAGE {st.number}/{len(self.plan.stages)} started: {st.summary()}")
-        self.apply_stage_outputs()
+        self.apply_stage_outputs(force_unistat)
 
     #===========================================================
 
-    def apply_stage_outputs(self):
+    def apply_stage_outputs(self, force_unistat=False):
         """Switches the heaters and the Unistat as the running stage says. Pauses if something refuses."""
         st, n = self.runner.stage, self.runner.stage.number
         targets = {ch: w for ch, w in st.power.items() if w > 0}
@@ -1386,7 +1440,7 @@ class TvacMonitor(QtWidgets.QMainWindow):
                     ev.info(f"Rigol CH{ch} ON (stage {n}, holding {w:g} W)")
         self.regulator.set_targets(targets, self.plan.power_tolerance)
         if st.setpoint is not None:
-            self.unistat.request_on(st.setpoint, f"stage {n}")     # waits min_off_s if it was just switched OFF
+            self.unistat.request_on(st.setpoint, f"stage {n}", force=force_unistat)  # else waits min_off_s
 
     #===========================================================
 
@@ -1808,13 +1862,17 @@ class TvacMonitor(QtWidgets.QMainWindow):
         self.btn_silence.setEnabled(self.alarm.sounding)
         self.btn_rearm.setEnabled(self.failsafe.tripped)
         running = self.datalog.active                        # a test locks channels and PSU settings
-        self.btn_channels.setEnabled(not running)
-        self.btn_channels.setToolTip("Locked while the test runs" if running
+        loaded = self.plan is not None                       # ... and so does a loaded test file
+        locked = "Locked while the test runs" if running else "Set by the loaded test file (unload it to change)"
+        self.btn_channels.setEnabled(not running and not loaded)
+        self.btn_channels.setToolTip(locked if running or loaded
                                      else "Choose which logger channels (CH1-CH20) to use")
-        self.btn_psu_settings.setEnabled(not running and connected)
-        self.btn_psu_settings.setToolTip("Locked while the test runs" if running
+        self.btn_psu_settings.setEnabled(not running and not loaded and connected)
+        self.btn_psu_settings.setToolTip(locked if running or loaded
                                          else "Connect the Rigol first" if not connected
                                          else "Voltage, current, OVP, OCP and failsafe per channel")
+        self.btn_load.setEnabled(not running)
+        self.btn_load.setText("Unload test file" if loaded and not running else "Load test file")
         if self.failsafe.tripped:
             why = self.rearm_blocker()
             self.lbl_rearm.setText("<span style='color:#2e7d32'><b>Ready to re-arm.</b></span>" if why is None
@@ -1844,9 +1902,18 @@ class TvacMonitor(QtWidgets.QMainWindow):
 
     def update_stage_bar(self):
         r = self.runner
-        self.stage_bar.setVisible(r is not None)
-        if r is None:
+        self.stage_bar.setVisible(self.plan is not None)
+        if self.plan is None:
             return
+        if r is None:                                        # loaded, not started: show what will run
+            stages = "<br>".join(st.summary() for st in self.plan.stages)
+            self.lbl_stage.setText(f"<b>Loaded: {self.plan.name}</b> ({self.plan.path.name}) &nbsp;·&nbsp; "
+                                   f"press <b>Start test</b> to run<br>{stages}")
+            self.btn_pause.hide()
+            self.btn_next.hide()
+            return
+        self.btn_pause.show()
+        self.btn_next.show()
         st, n = r.stage, len(self.plan.stages)
         head = f"<b>{self.plan.name}</b> &nbsp; Stage <b>{st.number}/{n}</b> \"{st.name}\""
         if r.state == "paused":
@@ -1959,7 +2026,7 @@ def build():
     win = TvacMonitor()
     ev.info(f"Drivers: GL840 {DRIVER_VERSIONS['graphtec']}, Rigol {DRIVER_VERSIONS['rigol']}, "
             f"Huber {DRIVER_VERSIONS['huber']}")
-    ev.info("Trip limits are empty: set both (Failsafe box) or load a test settings file with Start test.")
+    ev.info("Trip limits are empty: set both (Failsafe box) or press Load test file.")
     ev.info("Press Connect to connect the GL840, the Rigol" + (" and the Unistat." if UNISTAT_IP else "."))
     win.update_connection_widgets()
     win.tick()
