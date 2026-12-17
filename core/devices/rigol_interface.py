@@ -16,7 +16,7 @@ thread; measure() only reads those stored values (no extra Rigol traffic).
 import time
 import threading
 
-from ..settings import (RigolDP832, RIGOL_IP, RIGOL_NAME, RIGOL_CHANNELS, RIGOL_GAP,
+from ..config import (RigolDP832, RIGOL_IP, RIGOL_NAME, RIGOL_CHANNELS, RIGOL_GAP,
                        RIGOL_SETTINGS, ev, err)
 
 
@@ -55,7 +55,10 @@ class RigolInterface:
         try:
             with self.lock:
                 try:
-                    dp = RigolDP832(ip=RIGOL_IP, name=RIGOL_NAME, channels=RIGOL_CHANNELS, keep_outputs=True)
+                    # command_gap: the driver's own measuring loop keeps the same pause as the window's
+                    # commands (default 0.05 s was too short: -410 "Query INTERRUPTED" beeps)
+                    dp = RigolDP832(ip=RIGOL_IP, name=RIGOL_NAME, channels=RIGOL_CHANNELS, keep_outputs=True,
+                                    command_gap=RIGOL_GAP)
                 except TypeError:
                     raise RuntimeError("rigol_dp832.py is too old: it would switch every output OFF on "
                                        "connect. Update it to the version with keep_outputs.") from None
@@ -190,6 +193,20 @@ class RigolInterface:
             self.call("configure_with_dict", {ch: self.settings[ch]})
         except Exception:
             ev.critical(f"Could NOT send the new settings to Rigol CH{ch} - check the power supply!")
+
+    def set_voltage(self, ch, volts):
+        """New output voltage for one channel (the test stages hold a heater power this way).
+        True if the Rigol took it. Not written to the event log each time: the samples table has V."""
+        if self.driver is None:
+            return False
+        try:
+            self.call("SetVoltage", ch, volts)
+        except Exception:
+            return False
+        self.settings[ch]["voltage"] = volts
+        return True
+
+    #===========================================================
 
     #===========================================================
     #   MEASUREMENTS (stored by the driver, no Rigol traffic)

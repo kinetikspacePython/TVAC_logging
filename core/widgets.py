@@ -5,7 +5,7 @@ Coloured tiles, buttons, colours and the alarm sound used by the window.
 """
 import threading
 
-from pyqtgraph.Qt import QtCore, QtWidgets
+from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
 try:
     import winsound                              # Windows: real two-tone beep
@@ -134,6 +134,29 @@ class NumberBox(QtWidgets.QDoubleSpinBox):
 
     def wheelEvent(self, event):
         event.ignore()                           # scrolling the panel never changes a value
+
+
+class LimitField(QtWidgets.QLineEdit):
+    """A number field that may be EMPTY (= not set). value() is a float or None.
+    Empty is shown as grey "not set"; anything that is not a number cannot be typed."""
+
+    def __init__(self, low, high, decimals=1):
+        super().__init__()
+        validator = QtGui.QDoubleValidator(low, high, decimals)
+        validator.setNotation(QtGui.QDoubleValidator.Notation.StandardNotation)
+        validator.setLocale(QtCore.QLocale.c())  # always a point, never a comma
+        self.setValidator(validator)
+        self.setPlaceholderText("not set")
+        self.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight)
+
+    def value(self):
+        text = self.text().strip()
+        if not text or not self.hasAcceptableInput():
+            return None
+        return round(float(text), 1)
+
+    def setValue(self, value):
+        self.setText("" if value is None else f"{value:.1f}")
 
 
 #===========================================================

@@ -21,11 +21,11 @@ from pathlib import Path
 
 #===========================================================
 #   1. SETTINGS FILE
-#   Default: settings.toml next to TVAC_GUI_main.py.
-#   Another one:  py TVAC_GUI_main.py other_settings.toml
+#   Default: settings.toml next to main.py.
+#   Another one:  py main.py other_settings.toml
 #===========================================================
 
-ROOT = Path(__file__).resolve().parent.parent           # folder that holds TVAC_GUI_main.py
+ROOT = Path(__file__).resolve().parent.parent           # folder that holds main.py
 
 _args = [a for a in sys.argv[1:] if a.endswith(".toml")]
 SETTINGS_FILE = Path(_args[0]) if _args else ROOT / "settings.toml"
@@ -142,7 +142,7 @@ def repo_path(key):
 #   Import the drivers from the folders above
 
 DRIVER_VERSIONS = {}
-for _key in ("graphtec", "rigol"):
+for _key in ("graphtec", "rigol", "huber"):
     _path, DRIVER_VERSIONS[_key] = repo_path(_key)
     if _path is not None:
         sys.path.insert(0, str(_path))
@@ -150,11 +150,13 @@ for _key in ("graphtec", "rigol"):
 try:
     import gl840
     import rigol_dp832
+    import huber_unistat
 except ModuleNotFoundError as e:
     sys.exit(f"Cannot import driver '{e.name}'. Check the folders in [repos] of {SETTINGS_FILE}.")
 
 from gl840 import GraphtecGL840                          # noqa: E402  (used by devices/graphtec_interface.py)
 from rigol_dp832 import RigolDP832                       # noqa: E402  (used by devices/rigol_interface.py)
+from huber_unistat import HuberUnistat                   # noqa: E402  (used by devices/unistat_interface.py)
 
 
 #===========================================================
@@ -194,8 +196,8 @@ RIGOL_SETTINGS  = {int(ch): dict(v) for ch, v in cfg["rigol"].get("channel_setti
 # DP832 limits per channel: (max voltage, max current, max OVP, max OCP)
 RIGOL_LIMITS    = {1: (30.0, 3.0, 33.0, 3.3), 2: (30.0, 3.0, 33.0, 3.3), 3: (5.0, 3.0, 5.5, 3.3)}
 
-# Failsafe (t_max = start value; the window's Set button can change it)
-T_MAX           = cfg["failsafe"]["t_max"]
+# Failsafe margins
+# The trip limits are NOT set here: both start empty and are set in the window or by a test settings file.
 WARN_MARGIN     = cfg["failsafe"].get("warn_margin", 5.0)
 REARM_MARGIN    = cfg["failsafe"].get("rearm_margin", 2.0)
 MAX_DATA_AGE    = cfg["failsafe"].get("max_data_age_s", 5.0)
@@ -207,6 +209,15 @@ CAMERA_FPS      = _cam.get("fps", 15)
 CAMERA_RETRY    = _cam.get("retry_s", 10)                # s between reconnect tries after the camera dropped
 CAMERA_WIDTH    = _cam.get("panel_width", 320)
 SNAPSHOT_DIR    = folder(_cam.get("snapshot_dir", "snapshots"))
+
+# Unistat (Huber, Pilot ONE). No [unistat] ip in settings.toml = no Unistat row in the window.
+_uni            = cfg.get("unistat", {})
+UNISTAT_IP      = _uni.get("ip", "")
+UNISTAT_PORT    = _uni.get("port", 8101)
+UNISTAT_PERIOD  = _uni.get("period_s", 2.0)             # s between full reads
+UNISTAT_RETRY   = _uni.get("retry_s", 5.0)              # s between reconnect tries after a drop
+UNISTAT_MIN_ON  = _uni.get("min_on_s", 300.0)           # s temperature control stays ON at least (end of test / stop)
+UNISTAT_MIN_OFF = _uni.get("min_off_s", 300.0)          # s temperature control stays OFF at least before ON again
 
 # Data log
 _logcfg         = cfg.get("logging", {})
@@ -256,6 +267,7 @@ rootLogger.addHandler(GuiLogHandler())
 log.info(f"Settings: {SETTINGS_FILE.resolve()}")
 log.info(f"GL840 driver: {Path(gl840.__file__).resolve()}  [{DRIVER_VERSIONS['graphtec']}]")
 log.info(f"Rigol driver: {Path(rigol_dp832.__file__).resolve()}  [{DRIVER_VERSIONS['rigol']}]")
+log.info(f"Huber driver: {Path(huber_unistat.__file__).resolve()}  [{DRIVER_VERSIONS['huber']}]")
 
 
 #===========================================================

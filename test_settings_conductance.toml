@@ -1,0 +1,92 @@
+# ===========================================================================
+#   TEST SETTINGS FILE (example)
+#   Start test > "Load test settings file ..." > pick this file.
+#   The window shows a summary first; nothing is applied until you press Yes.
+#
+#   On start: the channels, names, power supply settings and trip limits below
+#   are applied, logging starts and stage 1 begins. Each stage sets the heater
+#   power and the Unistat temperature and runs UNTIL its condition is met, then
+#   the next stage starts. After the last stage: all power supply outputs OFF,
+#   Unistat temperature control OFF, log saved, test ended.
+#
+#   A failsafe trip (above t_max, below t_min, or no GL840 data while heating)
+#   switches every output and the Unistat OFF and PAUSES the stages: re-arm,
+#   then press Resume to start that stage again.
+#
+#   The whole file is stored in the test database (tests table).
+# ===========================================================================
+
+[test]
+name = "Bearing conductance, run 1"
+
+[failsafe]
+t_max = 100.0                     # °C, upper trip limit (any thermocouple above it -> trip)
+t_min = -60.0                     # °C, lower trip limit (any thermocouple below it -> trip)
+
+[thermocouples]                   # GL840 channel = name. Only these channels are read, logged and watched.
+11 = "Heater"
+12 = "Plate bot"
+13 = "top surface"
+14 = "back tvac"
+15 = "left tvac"
+16 = "right tvac"
+18 = "output"
+20 = "input"
+
+[rigol]
+failsafe_channels = [1]           # channels with a heater on them: run by the stages, locked without limits
+power_tolerance_pct = 1.0         # % : the heater voltage is only changed when the measured power is
+                                  #     further than this from the stage's value; inside it the voltage stays fixed
+
+[rigol.channel_settings.1]        # heater: voltage = START voltage; the stages then set what gives the power
+voltage = 2.0                     # V
+current = 1.5                     # A, current limit
+ovp = 28.0                        # V, over-voltage protection: the voltage never goes above 95 % of it
+ocp = 1.6                         # A, over-current protection
+
+[steady_state]                    # used by  until = { steady_state = [...] }
+window_h = 5.0                    # compare the mean of the last minute with the same minute this long ago
+average_s = 60                    # length of that "minute"
+max_rate_K_per_h = 0.1            # steady when |rate| < this on EVERY listed sensor (0.5 K in 5 h)
+# The check starts only after one full window inside the stage (here 5 h + 1 min).
+
+# ---------------------------------------------------------------------------
+#   STAGES, in order. Each one:
+#     name                = shown in the window and the log
+#     heater_power_W      = { channel = W }; a heater channel not listed, or 0, is OFF
+#     unistat_setpoint_C  = Unistat setpoint (°C); its temperature control is switched ON.
+#                           Leave it out to leave the Unistat as it is.
+#     until               = when the stage ends, one of:
+#         { steady_state = [1, 2, 3, 4, 5, 6] }     steady state on these sensors (see above)
+#         { duration_h = 2 }   (or duration_min, duration_s)
+#         { sensor = 5, above = 40.0 }   /   { sensor = 6, below = -45.0 }
+#         "manual"                                  until you press Next stage
+#       Several conditions in one stage:
+#         { any = [ { sensor = 12, above = 25.0 }, { duration_h = 2 } ] }      whichever comes first
+#         { all = [ { steady_state = [18, 20] }, { sensor = 12, below = 25.0 } ] }   all of them at once
+#       (one 'until' per stage; Next stage always ends a stage by hand)
+# ---------------------------------------------------------------------------
+
+[[stage]]
+name = "Cold, 5 W"
+heater_power_W = { 1 = 5.0 }
+unistat_setpoint_C = -50.0
+until = { steady_state = [18, 20] }
+
+[[stage]]
+name = "Medium, 5 W"
+heater_power_W = { 1 = 5.0 }
+unistat_setpoint_C = -15.0
+until = { steady_state = [18, 20] }
+
+[[stage]]
+name = "Hot, 5 W"
+heater_power_W = { 1 = 5.0 }
+unistat_setpoint_C = 20.0
+until = { steady_state = [18, 20] }
+
+[[stage]]
+name = "Ambient"
+heater_power_W = { 1 = 0 }
+unistat_setpoint_C = 40.0
+until = { all = [ { sensor = 12, above = 30.0 }, { sensor = 20, above = 30.0 }] }

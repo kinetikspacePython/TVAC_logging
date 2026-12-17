@@ -14,7 +14,7 @@ import threading
 
 import numpy as np
 
-from ..settings import (GraphtecGL840, GRAPHTEC_IP, GRAPHTEC_PORT, GRAPHTEC_PERIOD, TC_CHANNELS, RATE_WINDOW, RATE_AVERAGE,
+from ..config import (GraphtecGL840, GRAPHTEC_IP, GRAPHTEC_PORT, GRAPHTEC_PERIOD, TC_CHANNELS, RATE_WINDOW, RATE_AVERAGE,
                        ev, err)
 
 
@@ -140,18 +140,21 @@ class GraphtecInterface:
 
     #===========================================================
 
-    def rates(self):
+    def rates(self, window=None, average=None):
         """{channel: (°C/h or None, seconds between the two averaged minutes)}:
 
-            (mean of the last minute  -  mean of the same minute rate_window earlier) / rate_window
+            (mean of the last minute  -  mean of the same minute `window` earlier) / window
 
-        The minute = rate_average_s in settings.toml (shorter for very short windows: at most half of it).
+        window  = the tiles' "°C/h over the last" (rate_window) unless given (the steady-state check
+                  of a test stage passes its own); average = rate_average_s unless given.
+        The minute = the average time (shorter for very short windows: at most half of the window).
         Averaging keeps single noisy readings out. Just after connecting there is less than the window:
         then the first minute of readings is used as the old one."""
         result = {ch: (None, 0) for ch in TC_CHANNELS}
         if self._n < 2:
             return result
-        avg = min(RATE_AVERAGE, self.rate_window / 2)
+        window = self.rate_window if window is None else window
+        avg = min(RATE_AVERAGE if average is None else average, window / 2)
         t_all = self._t[:self._n]
         for ch in TC_CHANNELS:
             v = self._v[:self._n, ch - 1]
@@ -159,12 +162,12 @@ class GraphtecInterface:
             if ok.sum() < 2:
                 continue
             tt, vv = t_all[ok], v[ok]
-            old_end = max(tt[-1] - self.rate_window, tt[0] + avg)     # end of the old minute
+            old_end = max(tt[-1] - window, tt[0] + avg)               # end of the old minute
             new = tt >= tt[-1] - avg                                  # the last minute
             old = (tt >= old_end - avg) & (tt <= old_end)              # the minute one window earlier
             if not new.any() or not old.any():
                 continue
-            span = tt[new].mean() - tt[old].mean()                     # = rate_window once there is enough data
+            span = tt[new].mean() - tt[old].mean()                     # = window once there is enough data
             if span < 1:
                 continue
             result[ch] = (float((vv[new].mean() - vv[old].mean()) / span * 3600), span)

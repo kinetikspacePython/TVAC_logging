@@ -9,10 +9,12 @@ the window asks whether to add the new test to it (same file, next test
 number) or to start a new file next to it.
 
 Tables:
-    samples   one row every period_s: temperatures, PSU, failsafe, test number
-    events    every event and warning (ON/OFF, trips, renames, ...), test number
+    samples   one row every period_s: temperatures, PSU, both trip limits, failsafe,
+              Unistat, test number, stage number (empty without a test settings file)
+    events    every event and warning (ON/OFF, trips, stages, renames, ...), test number
     tests     one row per test in this file: start/stop, channels and their
-              names, PSU settings, trip limit, settings.toml, driver versions
+              names, PSU settings, trip limits, settings.toml, the test settings
+              file (name and whole text), driver versions
     info      the details of the first test (kept for older tools)
 Every row is saved at once (safe if the PC crashes).
 Open it with plot_log.py, DB Browser for SQLite, Excel (via plot_log.py --csv)
@@ -24,7 +26,7 @@ import sqlite3
 import threading
 import logging as log
 
-from .settings import (SETTINGS_FILE, DRIVER_VERSIONS, DATA_DIR, LOG_PERIOD, GRAPHTEC_PERIOD,
+from .config import (SETTINGS_FILE, DRIVER_VERSIONS, DATA_DIR, LOG_PERIOD, GRAPHTEC_PERIOD,
                        TC_CHANNELS, RIGOL_CHANNELS, rootLogger, ev, is_event)
 
 
@@ -72,6 +74,13 @@ def _columns(db, table):
     return [r[1] for r in db.execute(f"PRAGMA table_info({table})")]
 
 
+# Unistat columns in the samples table: (column name after "unistat_", type)
+UNISTAT_COLUMNS = [("setpoint_degC", "REAL"), ("internal_degC", "REAL"), ("process_degC", "REAL"),
+                   ("pump_mbar", "REAL"), ("control_on", "INTEGER"), ("compressor_on", "INTEGER"),
+                   ("error", "INTEGER"), ("warning", "INTEGER")]
+UNISTAT_KEYS = {"setpoint_degC": "setpoint", "internal_degC": "internal", "process_degC": "process"}
+
+
 class DataLog:
 
     def __init__(self):
@@ -88,8 +97,9 @@ class DataLog:
 
     #===========================================================
 
-    def start(self, limit, psu_settings, failsafe_channels, names, append_to=None):
-        """New database in today's folder, or the next test in `append_to`."""
+    def start(self, limits, psu_settings, failsafe_channels, names, append_to=None, plan=None):
+        """New database in today's folder, or the next test in `append_to`.
+        limits = (lower, upper) °C; plan = the loaded test settings file (core/stages.py) or None."""
         folder = todays_folder()
         folder.mkdir(parents=True, exist_ok=True)
         self.path = append_to or self._new_file(folder)
@@ -104,7 +114,10 @@ class DataLog:
         cols += [(f"ch{ch}_degC", "REAL") for ch in TC_CHANNELS]
         for ch in RIGOL_CHANNELS:
             cols += [(f"psu{ch}_on", "INTEGER"), (f"psu{ch}_V", "REAL"), (f"psu{ch}_A", "REAL"), (f"psu{ch}_W", "REAL")]
-        cols += [("tmax_degC", "REAL"), ("limit_degC", "REAL"), ("failsafe_tripped", "INTEGER")]
+        cols += [("tmax_degC", "REAL"), ("limit_degC", "REAL"), ("limit_low_degC", "REAL"),
+                 ("failsafe_tripped", "INTEGER")]
+        cols += [(f"unistat_{key}", kind) for key, kind in UNISTAT_COLUMNS]
+        cols += [("stage", "INTEGER")]
         have = _columns(self._db, "samples")
         if not have:
             self._db.execute(f"CREATE TABLE samples ({', '.join(f'{c} {t}' for c, t in cols)})")
@@ -130,12 +143,16 @@ class DataLog:
             "failsafe_psu_channels": ", ".join(map(str, failsafe_channels)),
             "psu_settings": "; ".join(f"CH{ch}: " + ", ".join(f"{k} {v}" for k, v in st.items())
                                       for ch, st in psu_settings.items()),
-            "trip_limit_degC_at_start": limit,
+            "trip_limit_degC_at_start": limits[1],
+            "trip_limit_low_degC_at_start": limits[0],
             "log_period_s": LOG_PERIOD,
             "settings_file": str(SETTINGS_FILE.resolve()),
             "settings_toml": SETTINGS_FILE.read_text(encoding="utf-8"),
             "gl840_driver": DRIVER_VERSIONS["graphtec"],
             "rigol_driver": DRIVER_VERSIONS["rigol"],
+            "huber_driver": DRIVER_VERSIONS.get("huber", ""),
+            "test_settings_file": str(plan.path.resolve()) if plan else "",
+            "test_settings_toml": plan.text if plan else "",
         }
         self._db.execute(f"INSERT INTO tests ({', '.join(test)}) VALUES ({', '.join('?' * len(test))})",
                          list(test.values()))
@@ -183,6 +200,11 @@ class DataLog:
                    "psu_channels TEXT, failsafe_psu_channels TEXT, psu_settings TEXT, "
                    "trip_limit_degC_at_start REAL, log_period_s REAL, settings_file TEXT, settings_toml TEXT, "
                    "gl840_driver TEXT, rigol_driver TEXT)")
+        have = _columns(db, "tests")                     # files from older versions get the new columns
+        for c, t in (("trip_limit_low_degC_at_start", "REAL"), ("huber_driver", "TEXT"),
+                     ("test_settings_file", "TEXT"), ("test_settings_toml", "TEXT")):
+            if c not in have:
+                db.execute(f"ALTER TABLE tests ADD COLUMN {c} {t}")
 
     #===========================================================
 
@@ -192,8 +214,10 @@ class DataLog:
 
     #===========================================================
 
-    def write(self, now, state, psu, t_max, limit, tripped):
-        """One sample. state = {ch: °C}, psu = {ch: (on, V, A)}. None / NaN are stored as NULL."""
+    def write(self, now, state, psu, t_max, limits, tripped, unistat=None, stage=None):
+        """One sample. state = {ch: °C}, psu = {ch: (on, V, A)}, limits = (lower, upper) °C,
+        unistat = values of the Unistat interface ({} when not connected), stage = stage number or None.
+        None / NaN are stored as NULL."""
         if not self.active:
             return
 
@@ -206,7 +230,12 @@ class DataLog:
             on, v, a = psu[ch]
             v, a = val(v), val(a)
             row += [int(on), v, a, None if v is None or a is None else v * a]
-        row += [val(t_max), limit, int(tripped)]
+        row += [val(t_max), limits[1], limits[0], int(tripped)]
+        unistat = unistat or {}
+        for key, kind in UNISTAT_COLUMNS:
+            x = val(unistat.get(UNISTAT_KEYS.get(key, key)))
+            row.append(int(x) if x is not None and kind == "INTEGER" else x)
+        row.append(stage)
 
         with self._lock:
             self._db.execute(f"INSERT INTO samples ({', '.join(self._sample_cols)}) "

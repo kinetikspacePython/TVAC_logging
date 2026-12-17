@@ -1,33 +1,38 @@
 """
 TVAC GUI
 ========
-Reads thermocouples from a Graphtec GL840, controls a Rigol DP832 power supply,
-switches the failsafe channels off when it gets too hot, beeps, logs data and
-shows a camera picture.
+Reads thermocouples from a Graphtec GL840, controls a Rigol DP832 power supply
+and a Huber Unistat (compressor), trips everything OFF outside the trip limits,
+beeps, logs data, shows a camera picture and runs a test from a test settings
+file stage by stage.
 
 Start it with:
-    py TVAC_GUI_main.py                        # uses settings.toml next to this file
-    py TVAC_GUI_main.py other_settings.toml    # uses another settings file
+    py main.py                        # uses settings.toml next to this file
+    py main.py other_settings.toml    # uses another settings file
 
-Everything you may want to change (IPs, channels, limits, camera, driver folders)
-is in settings.toml, not in the code.
+What you may want to change (IPs, channels, camera, driver folders) is in
+settings.toml. A test (channels, names, PSU settings, trip limits, stages) is
+in a test settings file, see test_settings_example.toml.
 
-This file is only the window. The work is done in the tvac_gui folder:
-    settings.py                      settings.toml, driver repos, constants, channel names, logging
+This file is only the window. The work is done in the core folder:
+    config.py                        settings.toml, driver repos, constants, channel names, logging
     failsafe.py                      all safety rules (trip, re-arm, heater lock)
+    stages.py                        test settings file, test stages, heater power
     datalog.py                       SQLite test records in TVAC_records/
-    widgets.py                       tiles, buttons, number boxes, colours, alarm sound
+    widgets.py                       tiles, buttons, number fields, colours, alarm sound
     devices/graphtec_interface.py    GL840: connect, channels, readings, °C/h
     devices/rigol_interface.py       Rigol: connect, one command at a time, ON/OFF, PSU settings
+    devices/unistat_interface.py     Huber Unistat: connect, readings, setpoint, control ON/OFF
     devices/camera_interface.py      USB camera or camera_server.py stream
 
 How this file is organised (top to bottom):
     Layout          build the window
     Camera          show the picture, snapshots
     Connections     Connect / Disconnect buttons
-    Safety          heaters on/off, failsafe check
+    Safety          heaters on/off, failsafe check and trip
     Buttons         operator actions and dialogs
-    Every second    tick(): read, failsafe, update the window
+    Test            start / stop, test settings file, stages
+    Every second    tick(): read, failsafe, stages, update the window
     Closing         confirm, switch everything off
 """
 import time
@@ -38,16 +43,18 @@ import logging as log
 import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
-from tvac_gui.settings import (SETTINGS_FILE, DRIVER_VERSIONS, TC_CHANNELS, LOGGER_CHANNELS, GRAPHTEC_IP,
-                           RIGOL_IP, RIGOL_CHANNELS, RIGOL_LIMITS, T_MAX, MAX_DATA_AGE, CAMERA_SOURCE,
+from core.config import (SETTINGS_FILE, DRIVER_VERSIONS, TC_CHANNELS, LOGGER_CHANNELS, GRAPHTEC_IP,
+                           RIGOL_IP, RIGOL_CHANNELS, RIGOL_LIMITS, MAX_DATA_AGE, CAMERA_SOURCE,
                            CAMERA_FPS, CAMERA_RETRY, CAMERA_WIDTH, DATA_DIR, LOG_PERIOD, RATE_WINDOW,
-                           TC_NAMES, save_tc_names, ev, gui_log_queue, err)
-from tvac_gui.devices.graphtec_interface import GraphtecInterface, MAX_RATE_WINDOW
-from tvac_gui.devices.rigol_interface import RigolInterface
-from tvac_gui.failsafe import Failsafe
-from tvac_gui.devices.camera_interface import Camera, cv2
-from tvac_gui.datalog import DataLog, todays_databases, describe
-from tvac_gui.widgets import Tile, button, NumberBox, Alarm, PALETTE, PSU_COLORS, VIEW_SPANS
+                           TC_NAMES, save_tc_names, UNISTAT_IP, UNISTAT_PERIOD, ev, gui_log_queue, err)
+from core.devices.graphtec_interface import GraphtecInterface, MAX_RATE_WINDOW
+from core.devices.rigol_interface import RigolInterface
+from core.devices.unistat_interface import UnistatInterface
+from core.failsafe import Failsafe
+from core.devices.camera_interface import Camera, cv2
+from core.datalog import DataLog, todays_databases, describe
+from core.widgets import Tile, button, NumberBox, LimitField, Alarm, PALETTE, PSU_COLORS, VIEW_SPANS
+from core.stages import load_plan, PlanError, StageRunner, PowerRegulator
 
 
 UNITS = {"s": 1, "min": 60, "h": 3600}                       # units of the °C/h window
@@ -61,19 +68,27 @@ class TvacMonitor(QtWidgets.QMainWindow):
         # devices and rules
         self.gl = GraphtecInterface()
         self.rigol = RigolInterface()
+        self.unistat = UnistatInterface()                    # hidden if settings.toml has no [unistat] ip
         self.failsafe = Failsafe()
         self.alarm = Alarm()
         self.camera = None                                   # Camera, None = not connected
         self.datalog = DataLog()
+        self.plan = None                                     # loaded test settings file (core/stages.py)
+        self.runner = None                                   # StageRunner while a test with stages runs
+        self.regulator = PowerRegulator()                    # heater power (W) of the running stage
+        self.stage_progress = ""
+        self.ended_text = ""                                 # how the last test with stages ended
 
         # data for the window
         self.psu_real = {ch: None for ch in RIGOL_CHANNELS}  # what the Rigol reports
         self.times = []
         self.tdata = {ch: [] for ch in TC_CHANNELS}
         self.pdata = {ch: [] for ch in RIGOL_CHANNELS}
+        self.udata = {"internal": [], "setpoint": []}        # Unistat lines in the temperature plot
+        self.uni_values, self.uni_age = {}, float("inf")     # latest Unistat readings
         self.tc_shown = {ch: True for ch in TC_CHANNELS}     # click a thermocouple tile to hide/show its line
         self.last_state = {ch: None for ch in TC_CHANNELS}
-        self.last_rates = {}                                 # °C/h per channel (tvac_gui/devices/graphtec_interface.py)
+        self.last_rates = {}                                 # °C/h per channel (core/devices/graphtec_interface.py)
         self.keep_outputs = False                            # chosen when closing the window
         self.flash = False
         self.colors = {ch: QtGui.QColor(PALETTE[(ch - 1) % len(PALETTE)]) for ch in LOGGER_CHANNELS}
@@ -122,6 +137,7 @@ class TvacMonitor(QtWidgets.QMainWindow):
             self._build_camera_dock()
         reset = self.view_menu.addAction("Put panels back in place")
         reset.triggered.connect(self.reset_docks)
+        self.show_limits()                                   # empty fields, no limit lines yet
 
     #===========================================================
 
@@ -139,8 +155,10 @@ class TvacMonitor(QtWidgets.QMainWindow):
     #===========================================================
 
     def _build_top_bar(self):
-        """Start/Stop test and plot view: always visible under the banner."""
+        """Start/Stop test and plot view, and below them the stage row (only while stages run)."""
+        outer = QtWidgets.QVBoxLayout()
         bar = QtWidgets.QHBoxLayout()
+        outer.addLayout(bar)
 
         self.btn_log = button("Start test", "#2e7d32", 32)
         self.btn_log.setMinimumWidth(120)
@@ -155,7 +173,26 @@ class TvacMonitor(QtWidgets.QMainWindow):
         self.view.addItems(list(VIEW_SPANS))
         self.view.setCurrentText("Last 30 min")
         bar.addWidget(self.view)
-        return bar
+
+        self.stage_bar = QtWidgets.QFrame()
+        self.stage_bar.setStyleSheet("QFrame { background:#e3f2fd; border-radius:6px; }")
+        row = QtWidgets.QHBoxLayout(self.stage_bar)
+        row.setContentsMargins(8, 4, 8, 4)
+        self.lbl_stage = QtWidgets.QLabel("")
+        self.lbl_stage.setWordWrap(True)
+        self.btn_pause = button("Pause", "#ef6c00", 30)
+        self.btn_pause.setToolTip("Pause: heaters OFF, the stage waits. Resume: the stage starts again "
+                                  "(its condition is judged again from then on).")
+        self.btn_pause.clicked.connect(self.pause_or_resume)
+        self.btn_next = button("Next stage", "#1565c0", 30)
+        self.btn_next.setToolTip("End this stage now and start the next one")
+        self.btn_next.clicked.connect(self.next_stage)
+        row.addWidget(self.lbl_stage, stretch=1)
+        row.addWidget(self.btn_pause)
+        row.addWidget(self.btn_next)
+        self.stage_bar.hide()
+        outer.addWidget(self.stage_bar)
+        return outer
 
     #===========================================================
 
@@ -165,6 +202,8 @@ class TvacMonitor(QtWidgets.QMainWindow):
         lay.addWidget(self._build_connections_box())
         lay.addWidget(self._build_thermocouple_box())
         lay.addWidget(self._build_psu_box())
+        if self.unistat.enabled:
+            lay.addWidget(self._build_unistat_box())
         lay.addWidget(self._build_failsafe_box())
         lay.addStretch(1)
 
@@ -194,13 +233,21 @@ class TvacMonitor(QtWidgets.QMainWindow):
         g.addWidget(self.lbl_dp, 1, 0)
         g.addWidget(self.btn_dp, 1, 1)
 
+        self.lbl_uni, self.btn_uni = None, None
+        if self.unistat.enabled:
+            self.lbl_uni = QtWidgets.QLabel()
+            self.btn_uni = button("Connect", "#1565c0", 30)
+            self.btn_uni.clicked.connect(self.toggle_unistat)
+            g.addWidget(self.lbl_uni, 2, 0)
+            g.addWidget(self.btn_uni, 2, 1)
+
         self.lbl_cam, self.btn_cam = None, None
         if CAMERA_SOURCE is not None:
             self.lbl_cam = QtWidgets.QLabel()
             self.btn_cam = button("Connect", "#1565c0", 30)
             self.btn_cam.clicked.connect(self.toggle_camera)
-            g.addWidget(self.lbl_cam, 2, 0)
-            g.addWidget(self.btn_cam, 2, 1)
+            g.addWidget(self.lbl_cam, 3, 0)
+            g.addWidget(self.btn_cam, 3, 1)
         g.setColumnStretch(0, 1)
         return box
 
@@ -250,6 +297,7 @@ class TvacMonitor(QtWidgets.QMainWindow):
         """(Re)builds the tiles for the channels in TC_CHANNELS, 3 per row, max/age tiles below."""
         for tile in self.tc_tiles.values():
             self.tc_grid.removeWidget(tile)
+            tile.hide()                                      # gone at once, deleted at the next event loop pass
             tile.deleteLater()
         self.tc_tiles = {}
 
@@ -331,6 +379,36 @@ class TvacMonitor(QtWidgets.QMainWindow):
 
     #===========================================================
 
+    def _build_unistat_box(self):
+        """Compressor (Unistat): one wide tile. Only test stages, trips and the end of a test write to it."""
+        box = QtWidgets.QGroupBox("Compressor (Unistat)")
+        lay = QtWidgets.QVBoxLayout(box)
+        self.tile_uni = Tile("Unistat internal temperature", size=18)
+        lay.addWidget(self.tile_uni)
+        row = QtWidgets.QHBoxLayout()
+        row.addStretch(1)
+        self.btn_uni_clear = button("Clear warning", "#ef6c00", 28)
+        self.btn_uni_clear.setToolTip("The Unistat keeps the last warning number even after you acknowledged it on "
+                                      "its panel. This deletes it (read it on the Unistat display first).")
+        self.btn_uni_clear.clicked.connect(self.clear_unistat_warning)
+        row.addWidget(self.btn_uni_clear)
+        lay.addLayout(row)
+        return box
+
+    #===========================================================
+
+    def clear_unistat_warning(self):
+        number = int(self.uni_values.get("warning") or 0)
+        if not number:
+            return
+        answer = QtWidgets.QMessageBox.question(
+            self, "Clear Unistat warning", f"Clear Unistat warning {number}?\n\nRead what it means on the Unistat "
+                                           f"display first. If its cause is still there, the warning comes back.")
+        if answer == QtWidgets.QMessageBox.StandardButton.Yes:
+            self.unistat.clear_warning()
+
+    #===========================================================
+
     def _build_failsafe_box(self):
         box = QtWidgets.QGroupBox("Failsafe")
         g = QtWidgets.QGridLayout(box)
@@ -342,12 +420,19 @@ class TvacMonitor(QtWidgets.QMainWindow):
         g.addWidget(self.btn_silence, 0, 0)
         g.addWidget(self.btn_rearm, 0, 1)
 
-        # trip limit: typing changes nothing until Set is pressed and confirmed
+        # trip limits: empty at start; typing changes nothing until Set is pressed and confirmed
         row = QtWidgets.QHBoxLayout()
-        row.addWidget(QtWidgets.QLabel("Trip limit"))
-        self.spin_limit = NumberBox(self.failsafe.limit, -50, 300, decimals=1, suffix=" °C")
-        self.spin_limit.valueChanged.connect(lambda _: self.update_limit_widgets())
-        row.addWidget(self.spin_limit, stretch=1)
+        self.edit_limit_low = LimitField(-200, 300)
+        self.edit_limit = LimitField(-200, 300)
+        for label, field in (("Lower", self.edit_limit_low), ("Upper", self.edit_limit)):
+            row.addWidget(QtWidgets.QLabel(label))
+            field.setFixedWidth(75)
+            field.textChanged.connect(lambda _: self.update_limit_widgets())
+            field.returnPressed.connect(self.set_limit)
+            row.addWidget(field)
+            row.addWidget(QtWidgets.QLabel("°C"))
+            row.addSpacing(6)
+        row.addStretch(1)
         self.btn_set_limit = button("Set", "#1565c0", 28)
         self.btn_set_limit.clicked.connect(self.set_limit)
         row.addWidget(self.btn_set_limit)
@@ -356,10 +441,10 @@ class TvacMonitor(QtWidgets.QMainWindow):
         self.lbl_limit = QtWidgets.QLabel("")
         g.addWidget(self.lbl_limit, 2, 0, 1, 2)
 
+        self.lbl_limit.setWordWrap(True)
         self.lbl_rearm = QtWidgets.QLabel("")
         self.lbl_rearm.setWordWrap(True)
         g.addWidget(self.lbl_rearm, 3, 0, 1, 2)
-        self.update_limit_widgets()
         return box
 
     #===========================================================
@@ -372,13 +457,26 @@ class TvacMonitor(QtWidgets.QMainWindow):
         self.tplot = pg.PlotWidget(axisItems={"bottom": pg.DateAxisItem()}, background="w")
         self.tplot.setLabel("left", "Temperature", "°C")
         self.tplot.addLegend(offset=(10, 10), brush=pg.mkBrush(255, 255, 255, 210))
+        # trip limit lines: hidden until the limits are set
         self.limit_line = pg.InfiniteLine(
-            pos=self.failsafe.limit, angle=0, pen=pg.mkPen("r", width=2, style=QtCore.Qt.PenStyle.DashLine),
-            label="Trip {value:.0f} °C", labelOpts={"position": 0.97, "color": "r", "anchors": [(1, 1), (1, 1)]})
-        self.tplot.addItem(self.limit_line)
+            pos=0, angle=0, pen=pg.mkPen("r", width=2, style=QtCore.Qt.PenStyle.DashLine),
+            label="Upper trip {value:.0f} °C", labelOpts={"position": 0.97, "color": "r", "anchors": [(1, 1), (1, 1)]})
+        self.limit_low_line = pg.InfiniteLine(
+            pos=0, angle=0, pen=pg.mkPen("#1565c0", width=2, style=QtCore.Qt.PenStyle.DashLine),
+            label="Lower trip {value:.0f} °C",
+            labelOpts={"position": 0.97, "color": "#1565c0", "anchors": [(1, 0), (1, 0)]})
+        for line in (self.limit_line, self.limit_low_line):
+            line.hide()
+            self.tplot.addItem(line, ignoreBounds=True)          # a far-away limit does not squash the plot
         self.tcurves = {}
         for ch in TC_CHANNELS:
             self._add_curve(ch)
+        self.ucurves = {}
+        if self.unistat.enabled:
+            self.ucurves["internal"] = self.tplot.plot(
+                pen=pg.mkPen("#000000", width=2, style=QtCore.Qt.PenStyle.DashLine), name="Unistat internal")
+            self.ucurves["setpoint"] = self.tplot.plot(
+                pen=pg.mkPen("#7f7f7f", width=1.5, style=QtCore.Qt.PenStyle.DotLine), name="Unistat setpoint")
 
         self.pplot = pg.PlotWidget(axisItems={"bottom": pg.DateAxisItem()}, background="w")
         self.pplot.setLabel("left", "PSU power", "W")
@@ -545,6 +643,14 @@ class TvacMonitor(QtWidgets.QMainWindow):
 
     #===========================================================
 
+    def toggle_unistat(self):
+        if self.unistat.connected:
+            self.unistat.disconnect()
+        else:
+            self.unistat.connect()
+
+    #===========================================================
+
     def toggle_camera(self):
         if self.camera:
             self.camera.stop()
@@ -561,6 +667,7 @@ class TvacMonitor(QtWidgets.QMainWindow):
     def poll_connections(self):
         """Picks up finished connects (5x a second) and refreshes the Connections box."""
         self.gl.poll()
+        self.unistat.poll()
         if self.rigol.poll():
             self.update_psu_titles()
             self.tick()
@@ -587,6 +694,15 @@ class TvacMonitor(QtWidgets.QMainWindow):
             btn.setText("Disconnect" if device.connected else "Connect")
             btn.setEnabled(not device.connecting)
 
+        if self.lbl_uni is not None:
+            dot, text = {"connecting":   ("#fb8c00", "connecting ..."),
+                         "connected":    ("#2e7d32", f"connected ({UNISTAT_IP})"),
+                         "reconnecting": ("#fb8c00", "lost, reconnecting ...")
+                         }.get(self.unistat.state, ("#9e9e9e", "not connected"))
+            self.lbl_uni.setText(f"<span style='color:{dot}; font-size:14pt'>&#9679;</span> <b>Unistat</b>  {text}")
+            self.btn_uni.setText("Disconnect" if self.unistat.connected else "Connect")
+            self.btn_uni.setEnabled(not self.unistat.connecting)
+
         if self.lbl_cam is not None:
             state = self.camera.state if self.camera else None
             dot, text = {"connecting":   ("#fb8c00", "connecting ..."),
@@ -599,7 +715,7 @@ class TvacMonitor(QtWidgets.QMainWindow):
 
     #===========================================================
     #   SAFETY
-    #   The rules are in tvac_gui/failsafe.py; here they are applied
+    #   The rules are in core/failsafe.py; here they are applied
     #   to the real Rigol outputs.
     #===========================================================
 
@@ -616,8 +732,8 @@ class TvacMonitor(QtWidgets.QMainWindow):
     #===========================================================
 
     def heater_lock_reason(self):
-        _, t_max, age = self.gl.readings()
-        return self.failsafe.heater_lock_reason(self.gl.connected, t_max, age)
+        state, _, age = self.gl.readings()
+        return self.failsafe.heater_lock_reason(self.gl.connected, state, age)
 
     #===========================================================
 
@@ -627,13 +743,29 @@ class TvacMonitor(QtWidgets.QMainWindow):
 
     #===========================================================
 
-    def check_failsafe(self, t_max, age):
-        """Trips (failsafe channels OFF) if too hot, or if the data stops while a heater is on."""
-        reason = self.failsafe.check(t_max, age, self.heaters_on(), self.gl.connected)
+    def outputs_active(self):
+        """True if a heater is ON, or test stages are driving the Unistat (then lost data must trip too)."""
+        driving = self.runner is not None and bool(self.uni_values.get("control_on"))
+        return self.heaters_on() or driving
+
+    #===========================================================
+
+    def check_failsafe(self, state, age):
+        """Trips outside the trip limits, or if the data stops while outputs are active.
+        A trip switches OFF every Rigol output and the Unistat's temperature control, and pauses the stages."""
+        reason = self.failsafe.check(state, age, self.outputs_active(), self.gl.connected)
         if reason is None:
             return
-        self.heaters_off()
-        ev.critical(f"FAILSAFE: {reason} -> heater channel(s) {self.failsafe.channels} OFF")
+        self.regulator.clear()
+        self.rigol.all_off()
+        what = "all Rigol outputs OFF"
+        if self.unistat.connected:
+            self.unistat.off_now("failsafe trip")            # a trip does not wait for the compressor times
+            what += ", Unistat temperature control OFF"
+        ev.critical(f"FAILSAFE: {reason} -> {what}")
+        if self.runner and self.runner.state == "running":
+            self.runner.pause(f"failsafe trip ({reason})")
+            ev.warning(f"Test stages PAUSED at stage {self.runner.stage.number}: re-arm, then press Resume.")
         self.snapshot("trip")                                # picture of the moment it tripped
 
     #===========================================================
@@ -662,6 +794,8 @@ class TvacMonitor(QtWidgets.QMainWindow):
 
     def all_off(self):
         self.rigol.all_off()
+        if self.runner and self.runner.state == "running":
+            self.pause_run("ALL OUTPUTS OFF pressed")
 
     #===========================================================
 
@@ -679,40 +813,83 @@ class TvacMonitor(QtWidgets.QMainWindow):
             return
         self.failsafe.rearm()
         self.alarm.set_active(False)
-        ev.info("Failsafe re-armed. Heaters stay OFF until you switch them on.")
+        if self.runner and self.runner.state == "paused":
+            ev.info(f"Failsafe re-armed. Everything stays OFF: press Resume to start stage "
+                    f"{self.runner.stage.number} again, or Stop test.")
+        else:
+            ev.info("Failsafe re-armed. Heaters stay OFF until you switch them on.")
         self.tick()
 
     #===========================================================
 
     def set_limit(self):
-        """Set pressed: confirm, then use the new trip limit (for this session; settings.toml keeps its value)."""
-        new, old = round(self.spin_limit.value(), 1), self.failsafe.limit
-        if new == old:
+        """Set pressed: confirm, then use both trip limits (for this session; nothing is saved to a file)."""
+        new_hi, new_lo = self.edit_limit.value(), self.edit_limit_low.value()
+        old_hi, old_lo = self.failsafe.limit, self.failsafe.limit_low
+        if (new_hi, new_lo) == (old_hi, old_lo):
             return
-        msg = f"Change the trip limit from {old:.1f} °C to {new:.1f} °C?"
-        _, t, _ = self.gl.readings()
-        if t is not None and t > new:
-            msg += f"\n\nWarning: {t:.1f} °C is already above {new:.1f} °C. The failsafe will trip at once."
-        answer = QtWidgets.QMessageBox.question(self, "Change trip limit", msg)
+        if new_hi is None or new_lo is None:
+            QtWidgets.QMessageBox.warning(self, "Trip limits", "Fill in both the lower and the upper trip limit.")
+            return
+        if new_lo >= new_hi:
+            QtWidgets.QMessageBox.warning(self, "Trip limits",
+                                          f"The lower limit ({new_lo:.1f} °C) must be below the upper "
+                                          f"limit ({new_hi:.1f} °C).")
+            return
+
+        def text(v):
+            return "not set" if v is None else f"{v:.1f} °C"
+        msg = (f"Set the trip limits?\n\nUpper: {text(old_hi)} -> {new_hi:.1f} °C\n"
+               f"Lower: {text(old_lo)} -> {new_lo:.1f} °C")
+        state, _, _ = self.gl.readings()
+        outside = {ch: v for ch, v in state.items() if v is not None and not new_lo <= v <= new_hi}
+        if outside:
+            ch, v = next(iter(outside.items()))
+            msg += (f"\n\nWarning: CH{ch} is already at {v:.1f} °C, outside these limits. The failsafe will "
+                    f"trip at once and switch everything OFF.")
+        answer = QtWidgets.QMessageBox.question(self, "Trip limits", msg)
         if answer != QtWidgets.QMessageBox.StandardButton.Yes:
-            self.spin_limit.setValue(old)                    # back to the active value
+            self.show_limits()                                # back to the active values
             return
-        ev.info(f"Trip limit changed from {old:.1f} °C to {new:.1f} °C by operator")
-        self.failsafe.limit = new
-        self.limit_line.setValue(new)
-        self.update_limit_widgets()
+        self.use_limits(new_lo, new_hi, "by operator")
         self.tick()
 
     #===========================================================
 
+    def use_limits(self, low, high, why):
+        old_lo, old_hi = self.failsafe.limit_low, self.failsafe.limit
+        self.failsafe.limit_low, self.failsafe.limit = low, high
+        ev.info(f"Trip limits set {why}: lower {low:.1f} °C, upper {high:.1f} °C"
+                + (f" (were {old_lo:.1f} / {old_hi:.1f} °C)" if old_lo is not None and old_hi is not None else ""))
+        self.show_limits()
+
+    #===========================================================
+
+    def show_limits(self):
+        """Fields and plot lines show the active limits."""
+        for field, line, value in ((self.edit_limit, self.limit_line, self.failsafe.limit),
+                                   (self.edit_limit_low, self.limit_low_line, self.failsafe.limit_low)):
+            field.setValue(value)
+            line.setVisible(value is not None)
+            if value is not None:
+                line.setValue(value)
+        self.update_limit_widgets()
+
+    #===========================================================
+
     def update_limit_widgets(self):
-        limit = self.failsafe.limit
-        pending = round(self.spin_limit.value(), 1) != limit
+        fs = self.failsafe
+        pending = (self.edit_limit.value(), self.edit_limit_low.value()) != (fs.limit, fs.limit_low)
         self.btn_set_limit.setEnabled(pending)
-        note = f"settings file: {T_MAX:.1f} °C" if limit != T_MAX else f"from {SETTINGS_FILE.name}"
-        text = f"Active: <b>{limit:.1f} °C</b> ({note}), re-arm below <b>{self.failsafe.rearm_level():.1f} °C</b>"
+        if fs.limits_set:
+            low, high = fs.rearm_band()
+            text = (f"Active: <b>{fs.limit_low:.1f} … {fs.limit:.1f} °C</b>, "
+                    f"re-arm between <b>{low:.1f}</b> and <b>{high:.1f} °C</b>")
+        else:
+            text = ("<span style='color:#c62828'><b>Trip limits not set.</b> Both are needed to start a test "
+                    "and to switch a heater ON.</span>")
         if pending:
-            text += "<br><span style='color:#c62828'>Press Set to use the new value.</span>"
+            text += "<br><span style='color:#c62828'>Press Set to use the new values.</span>"
         self.lbl_limit.setText(text)
 
     #===========================================================
@@ -798,6 +975,8 @@ class TvacMonitor(QtWidgets.QMainWindow):
         legend.clear()
         for ch in sorted(self.tcurves):
             legend.addItem(self.tcurves[ch], self.tc_label(ch))
+        for key, curve in self.ucurves.items():
+            legend.addItem(curve, f"Unistat {key}")
 
     #===========================================================
 
@@ -878,8 +1057,8 @@ class TvacMonitor(QtWidgets.QMainWindow):
             rows[ch] = (fs, v, a, ovp, ocp)
         lay.addLayout(grid)
 
-        note = QtWidgets.QLabel("Failsafe channels are switched OFF when the trip limit is exceeded, and can "
-                                "only be switched ON when it is safe.\nCH1/CH2: max 30 V, 3 A.   CH3: max 5 V, 3 A.")
+        note = QtWidgets.QLabel("A failsafe trip switches every output OFF. Failsafe channels (heaters) can "
+                                "only be switched ON with both trip limits set and when it is safe.\nCH1/CH2: max 30 V, 3 A.   CH3: max 5 V, 3 A.")
         note.setStyleSheet("color:#555")
         lay.addWidget(note)
         lay.addWidget(self._ok_cancel(dlg))
@@ -998,44 +1177,348 @@ class TvacMonitor(QtWidgets.QMainWindow):
 
     #===========================================================
 
+    #===========================================================
+    #   TEST: START / STOP, TEST SETTINGS FILE, STAGES
+    #===========================================================
+
     def toggle_test(self):
-        """Start test: confirm, then log and lock channels + PSU settings. Stop test: confirm, unlock."""
+        """Start test: with a test settings file (stages) or without one. Stop test: confirm, then stop."""
         if self.datalog.active:
-            answer = QtWidgets.QMessageBox.question(
-                self, "Stop test", "Stop the test?\n\nLogging stops and channels and power supply settings "
-                                   "can be changed again. The outputs stay as they are.")
-            if answer != QtWidgets.QMessageBox.StandardButton.Yes:
-                return
-            self.log_timer.stop()
-            self.datalog.stop()
-            ev.info("Test stopped")
+            self.stop_test()
         else:
+            self.start_test()
+        self.tick()                                          # banner and locked buttons update at once
+
+    #===========================================================
+
+    def stop_test(self):
+        if self.runner is not None:
+            left = self.unistat.wait_left(False) if self.unistat.connected else 0
+            uni = ("the Unistat temperature control goes OFF" if left <= 0 else
+                   f"the Unistat temperature control goes OFF in {left:.0f} s, once the compressor has run "
+                   f"its minimum time")
+            answer = QtWidgets.QMessageBox.question(
+                self, "Stop test", f"Stop the test \"{self.plan.name}\" now (stage {self.runner.stage.number} "
+                                   f"of {len(self.plan.stages)})?\n\nAll power supply outputs go OFF at once, "
+                                   f"{uni}, and the log is saved and closed.")
+            if answer == QtWidgets.QMessageBox.StandardButton.Yes:
+                self.finish_test("stopped by operator")
+            return
+        answer = QtWidgets.QMessageBox.question(
+            self, "Stop test", "Stop the test?\n\nLogging stops and channels and power supply settings "
+                               "can be changed again. The outputs stay as they are.")
+        if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+        self.log_timer.stop()
+        self.datalog.stop()
+        ev.info("Test stopped")
+
+    #===========================================================
+
+    def start_test(self):
+        mode = self.ask_start_mode()
+        if mode is None:
+            return
+        plan = None
+        if mode == "file":
+            path = self.ask_plan_path()
+            if not path:
+                return
+            try:
+                plan = load_plan(path)
+            except PlanError as e:
+                ev.warning(f"Test settings file not loaded: {e}")
+                QtWidgets.QMessageBox.warning(self, "Test settings file", str(e))
+                return
+            why = self.plan_blocker(plan)
+            if why:
+                ev.warning(f"Test \"{plan.name}\" not started: {why}")
+                QtWidgets.QMessageBox.warning(self, "Cannot start this test", why)
+                return
+            msg = ("Start this test?\n\n" + plan.summary() + "\n\n"
+                   "On Start the channels, names, power supply settings and trip limits above are applied, "
+                   "logging starts and stage 1 begins. Until the test ends, channels and power supply "
+                   "settings are locked and the heater outputs are run by the stages.")
+        else:
+            if not self.failsafe.limits_set:
+                QtWidgets.QMessageBox.information(
+                    self, "Start test", "Set both trip limits (Failsafe box) before starting a test.")
+                return
             psu = "\n".join(f"      CH{ch}: {s['voltage']:g} V, {s['current']:g} A"
                             + (f", OVP {s['ovp']:g} V" if "ovp" in s else "")
                             + (f", OCP {s['ocp']:g} A" if "ocp" in s else "")
                             + ("   (failsafe)" if ch in self.failsafe.channels else "")
                             for ch, s in self.rigol.settings.items()) or "      (Rigol not connected)"
-            msg = ("Start the test?\n\n"
+            msg = ("Start the test (no test settings file, no stages)?\n\n"
                    "While the test runs:\n"
                    "  - all data is logged\n"
                    "  - thermocouple channels cannot be added or removed\n"
                    "  - power supply settings and failsafe channels cannot be changed\n\n"
                    f"Thermocouples: {', '.join(self.tc_label(c) for c in TC_CHANNELS)}\n"
-                   f"Trip limit: {self.failsafe.limit:.1f} °C\n"
+                   f"Trip limits: {self.failsafe.limit_low:.1f} … {self.failsafe.limit:.1f} °C\n"
                    f"Power supply:\n{psu}")
-            existing = todays_databases()
-            choice = self.ask_start(msg, existing[-1] if existing else None)
-            if choice is None:
+
+        existing = todays_databases()
+        choice = self.ask_start(msg, existing[-1] if existing else None)
+        if choice is None:
+            return
+        if plan:
+            self.apply_plan(plan)
+        try:
+            self.datalog.start((self.failsafe.limit_low, self.failsafe.limit), self.rigol.settings,
+                               self.failsafe.channels, TC_NAMES,
+                               append_to=existing[-1] if choice == "append" else None, plan=plan)
+        except (OSError, sqlite3.Error) as e:
+            ev.error(f"Cannot start the test log in {DATA_DIR}: {err(e)}")
+            return
+        ev.info("Test started: thermocouple channels, power supply settings and failsafe channels locked")
+        self.ended_text = ""
+        if plan:
+            self.plan, self.runner = plan, StageRunner(plan)
+            ev.info(f"Test \"{plan.name}\" from {plan.path.name}: {len(plan.stages)} stage(s)")
+            self.enter_stage(0)
+        self.log_sample()                                    # first sample right away
+        self.log_timer.start(int(LOG_PERIOD * 1000))
+
+    #===========================================================
+
+    def ask_start_mode(self):
+        """'file' = load a test settings file, 'manual' = start without one, None = cancel.
+        (Separate function so tests can replace it.)"""
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Icon.Question)
+        box.setWindowTitle("Start test")
+        box.setText("Start a test from a test settings file?")
+        box.setInformativeText("A test settings file sets the channels, names, power supply, trip limits and "
+                               "the stages (heater power, Unistat temperature, until when).\n\n"
+                               "Without a file the test only logs; you switch the outputs yourself.")
+        load = box.addButton("Load test settings file ...", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        manual = box.addButton("Start without a file", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        cancel = box.addButton("Cancel", QtWidgets.QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(load)
+        box.setEscapeButton(cancel)
+        box.exec()
+        return {load: "file", manual: "manual"}.get(box.clickedButton())
+
+    #===========================================================
+
+    def ask_plan_path(self):
+        """File dialog for the test settings file; None = cancel. (Separate function so tests can replace it.)"""
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Test settings file", str(SETTINGS_FILE.parent),
+                                                        "Test settings (*.toml);;All files (*)")
+        return path or None
+
+    #===========================================================
+
+    def plan_blocker(self, plan):
+        """None if this test can start now, otherwise what has to happen first."""
+        if not self.gl.connected:
+            return "Connect the GL840 first."
+        if (plan.rigol or plan.failsafe_channels) and not self.rigol.connected:
+            return "Connect the Rigol first: the file has power supply settings."
+        if plan.uses_unistat:
+            if not self.unistat.enabled:
+                return "The stages set the Unistat, but settings.toml has no [unistat] ip."
+            if not self.unistat.connected:
+                return "Connect the Unistat first: the stages set its temperature."
+            lo, hi = self.uni_values.get("min_setpoint"), self.uni_values.get("max_setpoint")
+            for st in plan.stages:
+                if st.setpoint is None:
+                    continue
+                if (lo is not None and st.setpoint < lo) or (hi is not None and st.setpoint > hi):
+                    return (f"Stage {st.number} sets the Unistat to {st.setpoint:g} °C, outside its own setpoint "
+                            f"limits {lo:g} … {hi:g} °C (set on the Unistat).")
+        if self.failsafe.tripped:
+            return "The failsafe is tripped: re-arm it first."
+        state, _, _ = self.gl.readings()
+        for ch, v in state.items():
+            if v is not None and not plan.limit_low < v < plan.limit:
+                return (f"CH{ch} is at {v:.1f} °C, outside the file's trip limits "
+                        f"{plan.limit_low:g} … {plan.limit:g} °C: it would trip at once.")
+        return None
+
+    #===========================================================
+
+    def apply_plan(self, plan):
+        """Uses the file's channels, names, trip limits and power supply settings (the test is about to start)."""
+        self.set_names({ch: plan.names[ch] for ch in plan.channels})
+        self.apply_channels(sorted(plan.channels))
+        self.use_limits(plan.limit_low, plan.limit, f"from {plan.path.name}")
+        for ch in plan.failsafe_channels:                    # heaters start OFF; the first stage switches them
+            if self.rigol.cmd.get(ch):
+                self.rigol.off(ch)
+        self.failsafe.channels[:] = plan.failsafe_channels
+        for ch, st in plan.rigol.items():
+            self.rigol.settings[ch] = dict(st)
+            self.rigol.apply(ch)
+            ev.info(f"Rigol CH{ch} set from {plan.path.name}: {st['voltage']:g} V, {st['current']:g} A, "
+                    f"OVP {st['ovp']:g} V, OCP {st['ocp']:g} A")
+        self.update_psu_titles()
+
+    #===========================================================
+
+    def enter_stage(self, index):
+        self.runner.start_stage(index)
+        st = self.runner.stage
+        ev.info(f"STAGE {st.number}/{len(self.plan.stages)} started: {st.summary()}")
+        self.apply_stage_outputs()
+
+    #===========================================================
+
+    def apply_stage_outputs(self):
+        """Switches the heaters and the Unistat as the running stage says. Pauses if something refuses."""
+        st, n = self.runner.stage, self.runner.stage.number
+        targets = {ch: w for ch, w in st.power.items() if w > 0}
+        for ch in self.plan.failsafe_channels:
+            if ch not in targets and self.rigol.cmd.get(ch):
+                self.rigol.off(ch)
+                ev.info(f"Rigol CH{ch} OFF (stage {n}: 0 W)")
+        if targets:
+            why = self.heater_lock_reason()
+            if why:
+                self.pause_run(f"heaters cannot go ON: {why}")
                 return
-            try:
-                self.datalog.start(self.failsafe.limit, self.rigol.settings, self.failsafe.channels, TC_NAMES,
-                                   append_to=existing[-1] if choice == "append" else None)
-                ev.info("Test started: thermocouple channels, power supply settings and failsafe channels locked")
-                self.log_sample()                            # first sample right away
-                self.log_timer.start(int(LOG_PERIOD * 1000))
-            except (OSError, sqlite3.Error) as e:
-                ev.error(f"Cannot start the test log in {DATA_DIR}: {err(e)}")
-        self.tick()                                          # banner and locked buttons update at once
+            for ch, w in targets.items():
+                if not self.rigol.cmd.get(ch):
+                    if not self.rigol.on(ch):
+                        self.pause_run(f"Rigol CH{ch} did not switch ON")
+                        return
+                    ev.info(f"Rigol CH{ch} ON (stage {n}, holding {w:g} W)")
+        self.regulator.set_targets(targets, self.plan.power_tolerance)
+        if st.setpoint is not None:
+            self.unistat.request_on(st.setpoint, f"stage {n}")     # waits min_off_s if it was just switched OFF
+
+    #===========================================================
+
+    def pause_run(self, reason):
+        """Stages wait, heaters OFF. The Unistat keeps its setpoint (a trip has already switched it off)."""
+        if self.runner is None or self.runner.state != "running":
+            return
+        self.runner.pause(reason)
+        self.regulator.clear()
+        self.heaters_off()
+        ev.warning(f"Test stages PAUSED at stage {self.runner.stage.number}: {reason}. Heaters OFF. "
+                   f"Press Resume to start the stage again, or Stop test.")
+
+    #===========================================================
+
+    def pause_or_resume(self):
+        r = self.runner
+        if r is None:
+            return
+        if r.state == "running":
+            self.pause_run("paused by operator")
+        elif r.state == "paused":
+            if self.failsafe.tripped:
+                QtWidgets.QMessageBox.information(self, "Resume", "Re-arm the failsafe first.")
+                return
+            if r.stage.setpoint is not None and not self.unistat.connected:
+                QtWidgets.QMessageBox.information(self, "Resume", "Connect the Unistat first.")
+                return
+            r.resume()
+            ev.info(f"Test stages RESUMED: stage {r.stage.number} starts again "
+                    f"(its condition is judged from now on)")
+            self.apply_stage_outputs()
+        self.tick()
+
+    #===========================================================
+
+    def next_stage(self):
+        r = self.runner
+        if r is None:
+            return
+        nxt = ("end the test (all outputs OFF, Unistat temperature control OFF, log saved)" if r.is_last
+               else f"start stage {r.stage.number + 1}: {self.plan.stages[r.index + 1].summary()}")
+        answer = QtWidgets.QMessageBox.question(
+            self, "Next stage", f"End stage {r.stage.number} \"{r.stage.name}\" now and {nxt}?")
+        if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+        ev.info(f"STAGE {r.stage.number} ended by operator (Next stage)")
+        if r.is_last:
+            self.finish_test("last stage ended by operator")
+        else:
+            self.enter_stage(r.index + 1)
+        self.tick()
+
+    #===========================================================
+
+    def step_stages(self, state, psu):
+        """Every second while stages run: hold the heater power, then check the stage's condition."""
+        r = self.runner
+        for tag, ok in self.unistat.take_results():
+            if tag == "stage" and not ok and r is not None and r.state == "running":
+                self.pause_run("the Unistat did not take the stage setting")
+        if r is None or r.state != "running" or self.failsafe.tripped:
+            return
+        self.regulate(psu)
+        met, self.stage_progress = r.check(state, self.gl.rates)
+        if not met:
+            return
+        ev.info(f"STAGE {r.stage.number} done: {r.met_text} reached")
+        if r.is_last:
+            self.finish_test("all stages done")
+        else:
+            self.enter_stage(r.index + 1)
+
+    #===========================================================
+
+    def regulate(self, psu):
+        """Every few seconds: new voltage for each heater so that it gives the stage's power."""
+        reg, now = self.regulator, time.time()
+        if not reg.targets or now - reg.last_step < reg.STEP_S:
+            return
+        reg.last_step = now
+        before = dict(reg.notes)
+        for ch, target in reg.targets.items():
+            on, v, a = psu[ch]
+            if not on or ch not in self.rigol.settings:
+                continue
+            start = self.plan.rigol.get(ch, {}).get("voltage") if self.plan else None
+            new = reg.new_voltage(ch, target, self.rigol.settings[ch]["voltage"], v, a, self.rigol.settings[ch], start)
+            if new is not None and self.rigol.set_voltage(ch, new):
+                self.update_psu_titles()
+        for ch, note in reg.notes.items():
+            if before.get(ch) != note:
+                ev.warning(f"Rigol CH{ch}: {note}")
+
+    #===========================================================
+
+    def check_unistat(self):
+        """Every second: does the Unistat's status (read every period_s) match what the GUI commanded?"""
+        problem = self.unistat.check_command(self.uni_values)
+        if problem is None:
+            return
+        expected_on, text = problem
+        if not expected_on:
+            ev.critical(text + " - switch it off on its panel!")
+            return
+        ev.error(text)
+        if self.runner and self.runner.state == "running" and self.runner.stage.setpoint is not None:
+            self.pause_run("the Unistat is not running")
+
+    #===========================================================
+
+    def finish_test(self, why):
+        """End of a test with stages: everything OFF, last sample, log closed."""
+        self.regulator.clear()
+        self.rigol.all_off()
+        uni = ""
+        if self.unistat.connected:
+            self.unistat.request_off(f"end of test: {why}")   # waits until it has run min_on_s
+            left = self.unistat.wait_left(False)
+            uni = (", Unistat temperature control OFF" if left <= 0 else
+                   f", Unistat temperature control OFF in {left:.0f} s (compressor minimum run time)")
+        n = self.runner.stage.number if self.runner else "-"
+        ev.info(f"TEST ENDED ({why}) at stage {n}: all power supply outputs OFF{uni}")
+        if self.runner:
+            self.runner.finish()
+        self.log_sample()
+        self.log_timer.stop()
+        path = self.datalog.path
+        self.datalog.stop()
+        self.ended_text = (f"Test \"{self.plan.name}\" ended {time.strftime('%H:%M')} ({why}), "
+                           f"saved in {path.name}")
+        self.runner, self.plan = None, None
 
     #===========================================================
 
@@ -1077,7 +1560,10 @@ class TvacMonitor(QtWidgets.QMainWindow):
         state, t_max, _ = self.gl.readings()
         psu, _ = self.psu_values()
         try:
-            self.datalog.write(time.time(), state, psu, t_max, self.failsafe.limit, self.failsafe.tripped)
+            uni, _ = self.unistat.readings()
+            stage = self.runner.stage.number if self.runner else None
+            self.datalog.write(time.time(), state, psu, t_max, (self.failsafe.limit_low, self.failsafe.limit),
+                               self.failsafe.tripped, uni, stage)
         except sqlite3.Error as e:
             self.log_timer.stop()
             self.datalog.active = False
@@ -1092,26 +1578,32 @@ class TvacMonitor(QtWidgets.QMainWindow):
 
         # 1. read the latest values (the drivers' own threads keep them fresh)
         state, t_max, age = self.gl.readings()
-        over = self.failsafe.is_over(t_max)
+        outside = any(self.failsafe.is_outside(v) for v in state.values())
         self.last_state = state
+        self.uni_values, self.uni_age = self.unistat.readings()
 
         # 2. failsafe and alarm
-        self.check_failsafe(t_max, age)
-        self.alarm.set_active(self.failsafe.tripped or over)
+        self.check_failsafe(state, age)
+        self.alarm.set_active(self.failsafe.tripped or outside)
         self.alarm.tick()
 
         # 3. console (stored values only, no extra device traffic)
         self.gl.print_state()
         self.rigol.print_state()
 
-        # 4. PSU values for the window (the data log has its own timer)
+        # 4. PSU values (the data log has its own timer), then the test stages and a waiting Unistat ON / OFF
         psu, self.psu_real = self.psu_values()
+        self.check_unistat()
+        self.step_stages(state, psu)
+        self.unistat.service()
 
         # 5. window
         self.update_plots(now, state, psu)
-        self.tile_inputs = (state, t_max, age, over, psu)    # kept so a setting change can redraw the tiles
+        self.update_unistat_tile()
+        self.tile_inputs = (state, t_max, age, outside, psu)  # kept so a setting change can redraw the tiles
         self.update_tiles(*self.tile_inputs)
-        self.update_banner(age, over)
+        self.update_banner(age, outside)
+        self.update_stage_bar()
         self.update_buttons()
         self.update_log_widgets()
         self.drain_log()
@@ -1129,6 +1621,10 @@ class TvacMonitor(QtWidgets.QMainWindow):
             _, v, a = psu[ch]
             self.pdata[ch].append(v * a if v is not None and a is not None else float("nan"))
             self.pcurves[ch].setData(self.times, self.pdata[ch], connect="finite")
+        for key, curve in self.ucurves.items():
+            v = self.uni_values.get(key) if self.uni_age < 3 * UNISTAT_PERIOD + 2 else None
+            self.udata[key].append(v if v is not None else float("nan"))
+            curve.setData(self.times, self.udata[key], connect="finite")
 
         mode = self.view.currentText()
         if mode != "Manual":
@@ -1140,7 +1636,7 @@ class TvacMonitor(QtWidgets.QMainWindow):
 
     #===========================================================
 
-    def update_tiles(self, state, t_max, age, over, psu):
+    def update_tiles(self, state, t_max, age, outside, psu):
         fs = self.failsafe
 
         # thermocouples
@@ -1148,12 +1644,15 @@ class TvacMonitor(QtWidgets.QMainWindow):
         for ch in self.tc_tiles:
             self.update_tc_tile(ch, state[ch])
 
-        # max temperature and data age
-        if t_max is None:
+        # max / min temperature and data age
+        values = [v for v in state.values() if v is not None]
+        if not values:
             self.tile_max.set("---", "off")
         else:
-            st = "alarm" if over else "warn" if fs.is_warning(t_max) else "normal"
-            self.tile_max.set(f"{t_max:.2f} °C", st, f"limit {fs.limit:.0f} °C")
+            t_max, t_min = max(values), min(values)
+            st = ("alarm" if outside else "warn" if fs.is_warning(t_max) or fs.is_warning(t_min) else "normal")
+            limits = (f"limits {fs.limit_low:g} … {fs.limit:g} °C" if fs.limits_set else "trip limits NOT SET")
+            self.tile_max.set(f"{t_max:.2f} °C", st, f"min {t_min:.2f} °C  ·  {limits}")
         if not self.gl.connected:
             self.tile_age.set("---", "off", "not connected")
         else:
@@ -1175,13 +1674,53 @@ class TvacMonitor(QtWidgets.QMainWindow):
                 tile.set("ON", "alarm", "ON although commanded OFF (front panel?)")
             elif not on and ch in fs.channels and lock:
                 tile.set("OFF", "off", f"locked: {lock}")    # tells why ON is grey
+            elif ch in self.regulator.targets:
+                note = self.regulator.notes.get(ch)
+                tile.set("ON", "warn" if note else "normal",
+                         f"{meas}\nstage: {self.regulator.targets[ch]:g} W" + (f" ({note})" if note else ""))
             else:
                 tile.set("ON" if on else "OFF", "normal" if on else "off", meas)
 
     #===========================================================
 
+    def update_unistat_tile(self):
+        """Compressor tile: internal temperature big; setpoint, state, errors below."""
+        if not self.unistat.enabled:
+            return
+        u, age = self.uni_values, self.uni_age
+        if not self.unistat.connected:
+            self.tile_uni.set("---", "off", "not connected")
+            return
+        if not u:
+            self.tile_uni.set("---", "off", "waiting for data ...")
+            return
+
+        def temp(x):
+            return f"{x:.2f} °C" if x is not None else "-"
+
+        running = "control ON" if u.get("control_on") else "control OFF"
+        comp = "compressor ON" if u.get("compressor_on") else "compressor OFF"
+        process = temp(u.get("process")) if u.get("process") is not None else "no sensor"
+        pump = f"{u['pump_mbar']:.0f} mbar" if u.get("pump_mbar") is not None else "-"
+        sub = f"setpoint {temp(u.get('setpoint'))}  ·  {running}  ·  {comp}\nprocess {process}  ·  pump {pump}"
+
+        waiting = self.unistat.pending_text()
+        if waiting:
+            sub += f"\n{waiting}"
+        if u.get("error"):
+            state, sub = "alarm", f"ERROR {int(u['error'])} (see Unistat display)\n" + sub
+        elif age > 3 * UNISTAT_PERIOD + 2:
+            state, sub = "warn", f"no new data for {age:.0f} s\n" + sub
+        elif u.get("warning"):
+            state, sub = "warn", f"warning {int(u['warning'])} (see Unistat display)\n" + sub
+        else:
+            state = "normal" if u.get("control_on") else "off"
+        self.tile_uni.set(temp(u.get("internal")), state, sub)
+
+    #===========================================================
+
     def update_tc_tile(self, ch, v):
-        """One thermocouple tile: value, change in °C/h (tvac_gui/devices/graphtec_interface.py), and a note. Hidden from the plot = grey, but the
+        """One thermocouple tile: value, change in °C/h (core/devices/graphtec_interface.py), and a note. Hidden from the plot = grey, but the
         value is still shown (and it still turns red above the limit: the failsafe watches it anyway)."""
         tile = self.tc_tiles[ch]
         shown = self.tc_shown[ch]
@@ -1192,26 +1731,30 @@ class TvacMonitor(QtWidgets.QMainWindow):
         hidden = "hidden from plot (click to show)"
         if v is None:
             tile.set("---", "off", "no reading" if shown else hidden)
-        elif self.failsafe.is_over(v):
-            tile.set(f"{v:.2f} °C", "alarm", f"{trend}\nabove limit" + ("" if shown else f", {hidden}"))
+        elif self.failsafe.is_outside(v):
+            where = "above the upper limit" if self.failsafe.is_over(v) else "below the lower limit"
+            tile.set(f"{v:.2f} °C", "alarm", f"{trend}\n{where}" + ("" if shown else f", {hidden}"))
         elif not shown:
             tile.set(f"{v:.2f} °C", "off", f"{trend}\n{hidden}")
         elif self.failsafe.is_warning(v):
-            tile.set(f"{v:.2f} °C", "warn", f"{trend}\n{self.failsafe.limit - v:.1f} °C to limit")
+            fs = self.failsafe
+            gap = min(x for x in (None if fs.limit is None else fs.limit - v,
+                                  None if fs.limit_low is None else v - fs.limit_low) if x is not None)
+            tile.set(f"{v:.2f} °C", "warn", f"{trend}\n{gap:.1f} °C to a limit")
         else:
             tile.set(f"{v:.2f} °C", "normal", trend)
 
     #===========================================================
 
-    def update_banner(self, age, over):
+    def update_banner(self, age, outside):
         fs = self.failsafe
         heaters = "ON" if self.heaters_on() else "OFF"
         if fs.tripped:
             self.flash = not self.flash if self.alarm.sounding else False
             bg = "#b71c1c" if self.flash else "#e53935"
-            text = f"FAILSAFE TRIPPED: {fs.reason}  -  heaters OFF"
-        elif over:
-            bg, text = "#e53935", "ABOVE LIMIT"
+            text = f"FAILSAFE TRIPPED: {fs.reason}  -  all outputs OFF"
+        elif outside:
+            bg, text = "#e53935", "OUTSIDE TRIP LIMITS"
         elif self.heaters_on() and not self.gl.connected:
             self.flash = not self.flash
             bg = "#b71c1c" if self.flash else "#e53935"
@@ -1222,10 +1765,16 @@ class TvacMonitor(QtWidgets.QMainWindow):
             bg, text = "#616161", f"Not connected: {missing}  -  heaters locked OFF"
         elif age > MAX_DATA_AGE:
             bg, text = "#ef6c00", f"No GL840 data for {age:.0f} s (reconnecting)  -  heaters locked OFF"
+        elif not fs.limits_set:
+            bg, text = "#616161", "Trip limits not set  -  heaters locked OFF"
         else:
-            bg, text = "#2e7d32", f"Failsafe armed  -  limit {fs.limit:.0f} °C  -  heaters {heaters}"
+            bg, text = "#2e7d32", f"Failsafe armed  -  {fs.limit_low:g} … {fs.limit:g} °C  -  heaters {heaters}"
 
-        if self.datalog.active:
+        if self.runner is not None:
+            r = self.runner
+            text += (f"  -  STAGE {r.stage.number}/{len(self.plan.stages)}" if r.state == "running"
+                     else "  -  STAGES PAUSED")
+        elif self.datalog.active:
             text += "  -  TEST RUNNING"
         self.banner.setText(text)
         self.banner.setStyleSheet(f"background:{bg}; color:white; border-radius:8px;")
@@ -1236,19 +1785,26 @@ class TvacMonitor(QtWidgets.QMainWindow):
         """Buttons are only clickable when they make sense; tooltips say why not."""
         lock = self.heater_lock_reason()
         connected = self.rigol.connected
+        staged = self.plan.failsafe_channels if self.runner is not None else []   # run by the stages
         for ch in RIGOL_CHANNELS:
             on = self.rigol.cmd[ch]
             heater_locked = ch in self.failsafe.channels and lock is not None
-            self.btn_ch_on[ch].setEnabled(connected and not on and not heater_locked)
-            self.btn_ch_off[ch].setEnabled(connected and on)
+            self.btn_ch_on[ch].setEnabled(connected and not on and not heater_locked and ch not in staged)
+            self.btn_ch_off[ch].setEnabled(connected and on and ch not in staged)
+            self.btn_ch_off[ch].setToolTip("Run by the test stages (ALL OUTPUTS OFF still works)"
+                                           if ch in staged else "")
             if not connected:
                 self.btn_ch_on[ch].setToolTip("Rigol not connected")
+            elif ch in staged:
+                self.btn_ch_on[ch].setToolTip("Run by the test stages: use Pause / Resume")
             elif heater_locked:
                 self.btn_ch_on[ch].setToolTip(f"Heater locked: {lock}")
             else:
                 self.btn_ch_on[ch].setToolTip("")
         self.btn_all_off.setEnabled(connected and any(self.rigol.cmd.values()))
 
+        if self.unistat.enabled:
+            self.btn_uni_clear.setEnabled(self.unistat.connected and bool(self.uni_values.get("warning")))
         self.btn_silence.setEnabled(self.alarm.sounding)
         self.btn_rearm.setEnabled(self.failsafe.tripped)
         running = self.datalog.active                        # a test locks channels and PSU settings
@@ -1281,8 +1837,33 @@ class TvacMonitor(QtWidgets.QMainWindow):
         else:
             self.btn_log.setText("Start test")
             self.btn_log.setStyleSheet(self.btn_log.styleSheet().replace("#c62828", "#2e7d32"))
-            self.lbl_log.setText(f"No test running (logs every {LOG_PERIOD:g} s when started)" if d.path is None
-                                 else f"Last test: {d.path.name}")
+            self.lbl_log.setText(self.ended_text or (f"No test running (logs every {LOG_PERIOD:g} s when started)"
+                                                     if d.path is None else f"Last test: {d.path.name}"))
+
+    #===========================================================
+
+    def update_stage_bar(self):
+        r = self.runner
+        self.stage_bar.setVisible(r is not None)
+        if r is None:
+            return
+        st, n = r.stage, len(self.plan.stages)
+        head = f"<b>{self.plan.name}</b> &nbsp; Stage <b>{st.number}/{n}</b> \"{st.name}\""
+        if r.state == "paused":
+            body = f"<span style='color:#c62828'><b>PAUSED</b>: {r.pause_reason}</span>"
+        else:
+            body = (f"until {st.until_text()} &nbsp;·&nbsp; {self.stage_progress} &nbsp;·&nbsp; "
+                    f"stage running {self.duration_text(r.elapsed())}")
+        waiting = self.unistat.pending_text()
+        if waiting:
+            body += f"<br><span style='color:#ef6c00'>Unistat: {waiting}</span>"
+        self.lbl_stage.setText(f"{head}<br>{body}")
+        self.btn_pause.setText("Resume" if r.state == "paused" else "Pause")
+        self.btn_pause.setEnabled(r.state == "running" or not self.failsafe.tripped)
+        self.btn_next.setEnabled(not self.failsafe.tripped)
+        self.btn_next.setText("End test" if r.is_last else "Next stage")
+        self.btn_next.setToolTip("End the last stage now: all OFF, log saved" if r.is_last
+                                 else "End this stage now and start the next one")
 
     #===========================================================
 
@@ -1318,6 +1899,12 @@ class TvacMonitor(QtWidgets.QMainWindow):
         """'off' = switch all outputs OFF, 'keep' = leave the Rigol as it is, None = do not close.
         (Separate function so tests can replace it.)"""
         test = "\n\nThe running test will be stopped and its log closed." if self.datalog.active else ""
+        if self.unistat.pending is not None:
+            test += (f"\n\nThe Unistat is waiting: {self.unistat.pending_text()}. Closing switches it now "
+                     f"(\"Keep\" leaves it as it is).")
+        if self.runner is not None:
+            test += ("\nThe test stages stop. \"Switch all OFF\" also switches the Unistat temperature "
+                     "control OFF; \"Keep\" leaves the Unistat as it is.")
         on = [ch for ch, is_on in self.rigol.cmd.items() if is_on] if self.rigol.connected else []
         if not on:                                           # nothing ON: a simple question
             answer = QtWidgets.QMessageBox.question(self, "Close TVAC monitor", "Close the TVAC monitor?" + test)
@@ -1344,8 +1931,19 @@ class TvacMonitor(QtWidgets.QMainWindow):
     def shutdown(self):
         """Runs after the window closed: log closed, outputs OFF, threads stopped."""
         self.log_timer.stop()
+        if self.runner is not None:
+            ev.warning(f"Window closed during stage {self.runner.stage.number}: the test stages stop")
+            if not self.keep_outputs and self.unistat.connected:
+                self.unistat.set_control(False, "window closed during a test")
+        elif self.unistat.pending is not None and not self.keep_outputs and self.unistat.connected:
+            ev.warning("Window closed before the compressor minimum time was over: Unistat switched now")
+            _, on, why, _ = self.unistat.pending
+            self.unistat.pending = None
+            if not on:
+                self.unistat.set_control(False, why + ", window closed")
         self.datalog.stop()
         self.rigol.shutdown(keep_outputs=self.keep_outputs)
+        self.unistat.stop()                                  # otherwise left as it is
         if self.camera:
             self.camera.stop()
         self.gl.stop()
@@ -1359,8 +1957,10 @@ class TvacMonitor(QtWidgets.QMainWindow):
 def build():
     app = pg.mkQApp("TVAC monitor")
     win = TvacMonitor()
-    ev.info(f"Drivers: GL840 {DRIVER_VERSIONS['graphtec']}, Rigol {DRIVER_VERSIONS['rigol']}")
-    ev.info("Press Connect to connect the GL840 and the Rigol.")
+    ev.info(f"Drivers: GL840 {DRIVER_VERSIONS['graphtec']}, Rigol {DRIVER_VERSIONS['rigol']}, "
+            f"Huber {DRIVER_VERSIONS['huber']}")
+    ev.info("Trip limits are empty: set both (Failsafe box) or load a test settings file with Start test.")
+    ev.info("Press Connect to connect the GL840, the Rigol" + (" and the Unistat." if UNISTAT_IP else "."))
     win.update_connection_widgets()
     win.tick()
     win.show()
