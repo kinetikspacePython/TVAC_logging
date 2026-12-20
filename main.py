@@ -56,7 +56,7 @@ from core.devices.camera_interface import Camera, cv2
 from core.datalog import DataLog, todays_databases, describe
 from core.widgets import Tile, button, NumberBox, LimitField, Alarm, PlotHistory, PALETTE, PSU_COLORS, VIEW_SPANS
 from core import __version__
-from core.stages import load_plan, PlanError, StageRunner, PowerRegulator, end_setpoint, END_RECHECK_S
+from core.stages import load_plan, PlanError, StageRunner, PowerRegulator, END_CHECK_S, END_DEADBAND_K
 
 
 UNITS = {"s": 1, "min": 60, "h": 3600}                       # units of the °C/h window
@@ -80,8 +80,8 @@ class TvacMonitor(QtWidgets.QMainWindow):
         self.regulator = PowerRegulator()                    # heater power (W) of the running stage
         self.stage_progress = ""
         self.ended_text = ""                                 # how the last test with stages ended
-        self.end_mode, self.end_changed = None, 0.0           # [end] stage: which side the setpoint was chosen for
         self.vent_ok = False                                 # [end] stage met: blue "venting allowed" banner
+        self.end_checked = 0.0                               # [end] stage: last time T_amb was checked
 
         # data for the window
         self.psu_real = {ch: None for ch in RIGOL_CHANNELS}  # what the Rigol reports
@@ -1456,42 +1456,49 @@ class TvacMonitor(QtWidgets.QMainWindow):
     #===========================================================
 
     def apply_end_stage(self, st):
-        """[end] stage: every power supply output OFF, Unistat setpoint from where the sensors are."""
+        """[end] stage: every power supply output OFF, Unistat at T_amb + setpoint_offset_K, with T_amb read
+        when the stage starts. The setpoint then stays fixed (a Resume keeps it)."""
         u = st.until
         self.regulator.clear()
         if any(self.rigol.cmd.get(ch) for ch in RIGOL_CHANNELS):
             self.rigol.all_off()
-        state, _, _ = self.gl.readings()
-        if state.get(u["ambient"]) is None:
-            self.pause_run(f"no reading from T_amb (CH{u['ambient']}) to choose the Unistat setpoint")
-            return
-        ev.info("END STAGE: all power supply outputs OFF. Waiting for temperature stabilisation: "
-                "DO NOT VENT the TVAC.")
-        self.end_mode, self.end_changed = None, 0.0
-        self.update_end_setpoint(st, state, first=True)
+        if st.setpoint is None:
+            state, _, _ = self.gl.readings()
+            amb = state.get(u["ambient"])
+            if amb is None:
+                self.pause_run(f"no reading from T_amb (CH{u['ambient']}) to set the Unistat")
+                return
+            wanted = round(amb + u["offset"], 1)
+            st.setpoint = min(wanted, u["max"])              # never above max_C
+            self.end_checked = time.time()
+            why = (f"T_amb {u['offset']:+g} K" if st.setpoint == wanted else
+                   f"T_amb {u['offset']:+g} K = {wanted:g} °C is above max_C, so max_C")
+            ev.info(f"END STAGE: all power supply outputs OFF. T_amb (CH{u['ambient']}) {amb:.2f} °C, Unistat "
+                    f"setpoint {st.setpoint:g} °C ({why}). Waiting for temperature stabilisation: "
+                    f"DO NOT VENT the TVAC.")
+        self.unistat.request_on(st.setpoint, f"stage {st.number}")
 
     #===========================================================
 
-    def update_end_setpoint(self, st, state, first=False):
-        """[end] stage, every second: changes the Unistat setpoint only when the sensors are on a different side
-        than when it was last chosen, and at most every END_RECHECK_S. Temperature control stays ON
-        throughout, so the compressor minimum ON / OFF times are not touched."""
+    def follow_end_setpoint(self, st, state):
+        """[end] stage, every END_CHECK_S: the Unistat setpoint follows T_amb (up or down) to
+        T_amb + setpoint_offset_K, at most max_C. Changes under END_DEADBAND_K are skipped so the
+        reading's last digit does not move it. Temperature control stays ON."""
+        if time.time() - self.end_checked < END_CHECK_S:
+            return
+        self.end_checked = time.time()
         u = st.until
-        choice = end_setpoint(u, state)
-        if choice is None:
-            if not first:
-                return                                       # all inside (or no T_amb): keep what is set
-            choice = ("warm", u["max"] - u["margin"], "all sensors already inside the range")
-        mode, setpoint, reason = choice
-        if not first and (mode == self.end_mode or time.time() - self.end_changed < END_RECHECK_S):
-            return
-        self.end_mode, self.end_changed = mode, time.time()
-        if setpoint == st.setpoint:
-            return
-        st.setpoint = setpoint
         amb = state.get(u["ambient"])
-        ev.info(f"END STAGE: Unistat setpoint {setpoint:g} °C ({reason}; T_amb {amb:.2f} °C)")
-        self.unistat.request_on(setpoint, f"stage {st.number}")
+        if amb is None:
+            return
+        new = min(round(amb + u["offset"], 1), u["max"])
+        if abs(new - st.setpoint) >= END_DEADBAND_K:
+            word = "rose" if new > st.setpoint else "dropped"
+            cap = ", capped at max_C" if new == u["max"] else ""
+            ev.info(f"END STAGE: T_amb {word} to {amb:.2f} °C: Unistat setpoint {st.setpoint:g} -> {new:g} °C "
+                    f"(T_amb {u['offset']:+g} K{cap})")
+            st.setpoint = new
+            self.unistat.request_on(new, f"stage {st.number}")
 
     #===========================================================
 
@@ -1570,8 +1577,8 @@ class TvacMonitor(QtWidgets.QMainWindow):
             self.enter_stage(r.index + 1)
             return
         if r.stage.is_end and r.stage.setpoint is not None:
-            self.update_end_setpoint(r.stage, state)
-        met, self.stage_progress = r.check(state, self.gl.rates)
+            self.follow_end_setpoint(r.stage, state)
+        met, self.stage_progress = r.check(state, self.gl.variation)
         if not met:
             return
         if r.is_last and r.stage.is_end:

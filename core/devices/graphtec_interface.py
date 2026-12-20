@@ -176,6 +176,41 @@ class GraphtecInterface:
 
     #===========================================================
 
+    def variation(self, window, average, channels=None):
+        """{channel: (band K or None, covered s)}: the steady-state check of a test stage.
+
+            band = max - min of the `average`-second means over the last `window` seconds
+
+        (ECSS-E-ST-31C 3.2.1.32: the temperature variation over a defined period below a defined value.)
+        The means keep single noisy readings out. covered = time from the first to the last mean that
+        has readings; a period without readings shows as fewer means (see the stage's coverage check)."""
+        chans = TC_CHANNELS if channels is None else channels
+        result = {ch: (None, 0.0) for ch in chans}
+        if self._n < 2 or average <= 0:
+            return result
+        t_all = self._t[:self._n]
+        t_last = t_all[-1]
+        i0 = int(np.searchsorted(t_all, t_last - window))
+        t = t_all[i0:]
+        nbins = max(int(np.ceil(window / average)), 1)
+        b = np.minimum(((t - (t_last - window)) // average).astype(int), nbins - 1)
+        for ch in chans:
+            v = self._v[i0:self._n, ch - 1]
+            ok = ~np.isnan(v)
+            if not ok.any():
+                continue
+            counts = np.bincount(b[ok], minlength=nbins)
+            sums = np.bincount(b[ok], weights=v[ok], minlength=nbins)
+            have = counts > 0
+            means = sums[have] / counts[have]
+            used = np.nonzero(have)[0]
+            covered = (used[-1] - used[0] + 1) * average if len(used) else 0.0
+            full = have.sum() >= 0.9 * nbins             # at most 10 % of the means missing
+            result[ch] = (float(means.max() - means.min()) if full else None, float(min(covered, window)))
+        return result
+
+    #===========================================================
+
     def print_state(self):
         if self.driver:
             self.driver.print_state()

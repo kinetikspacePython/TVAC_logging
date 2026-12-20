@@ -8,7 +8,8 @@ and runs UNTIL a condition is met; after a short hold (5 s by default, with the
 finished stage's settings unchanged) the next stage starts.
 
 An optional [end] section adds a last stage for safe venting: all power supply
-outputs OFF, Unistat setpoint chosen from where the sensors are (end_setpoint),
+outputs OFF, Unistat setpoint = T_amb + setpoint_offset_K, at most max_C (T_amb read when the stage
+starts, then every 10 min the setpoint follows T_amb up or down),
 until every other sensor is above the live T_amb reading and below max_C. Then the test is complete
 and the TVAC can be vented. After the last
 stage the window switches everything off, saves the log and ends the test.
@@ -58,8 +59,7 @@ class Stage:
         if self.is_end:
             u = self.until
             uni = (f"Unistat {self.setpoint:g} °C" if self.setpoint is not None else
-                   f"Unistat {u['max'] - u['margin']:g} °C if sensors are below T_amb, T_amb if any is above "
-                   f"{u['max']:g} °C, halfway if both")
+                   f"Unistat at T_amb {u['offset']:+g} K, at most {u['max']:g} °C (follows T_amb every 10 min)")
             return (f"Stage {self.number} \"{self.name}\": all power supply outputs OFF, {uni}, "
                     f"until {self.until_text()} (do not vent before)")
         heat = ", ".join(f"CH{ch} {w:g} W" for ch, w in self.power.items() if w > 0) or "heaters OFF"
@@ -103,7 +103,7 @@ class Plan:
         self.power_tolerance = 1.0       # %, the heater voltage is only changed when the power is further off
         self.steady_window = 5 * 3600.0  # s
         self.steady_average = 60.0       # s
-        self.steady_max_rate = 0.1       # K/h
+        self.steady_band = 0.5           # K, max - min of the 1-minute means over the window (ECSS-style)
         self.stage_hold = 5.0            # s between a stage's condition being met and the next stage starting
         self.stages = []
 
@@ -126,8 +126,8 @@ class Plan:
                          f"OVP {s['ovp']:g} V, OCP {s['ocp']:g} A"
                          + ("   (heater, failsafe)" if ch in self.failsafe_channels else ""))
         lines.append(f"Heater power held within ±{self.power_tolerance:g} % of each stage's value")
-        lines.append(f"Steady state: |rate| < {self.steady_max_rate:g} K/h over {self.steady_window / 3600:g} h "
-                     f"({self.steady_average:g} s means)")
+        lines.append(f"Steady state: every {self.steady_average:g} s mean within {self.steady_band:g} K "
+                     f"(max - min) over the last {self.steady_window / 3600:g} h, on each listed sensor")
         if self.stage_hold > 0 and len(self.stages) > 1:
             lines.append(f"Between stages: {self.stage_hold:g} s hold with the finished stage's settings unchanged")
         lines += [st.summary() for st in self.stages]
@@ -243,8 +243,16 @@ def load_plan(path):
         plan.steady_window = (number(ss["window_h"], "[steady_state] window_h") or 5) * 3600
     if "average_s" in ss:
         plan.steady_average = number(ss["average_s"], "[steady_state] average_s") or 60
-    if "max_rate_K_per_h" in ss:
-        plan.steady_max_rate = number(ss["max_rate_K_per_h"], "[steady_state] max_rate_K_per_h") or 0.1
+    if "max_variation_K" in ss:
+        plan.steady_band = number(ss["max_variation_K"], "[steady_state] max_variation_K") or 0.5
+    elif "max_rate_K_per_h" in ss:                         # older files: a rate over the window = a band
+        rate = number(ss["max_rate_K_per_h"], "[steady_state] max_rate_K_per_h") or 0.1
+        plan.steady_band = rate * plan.steady_window / 3600
+    if plan.steady_band is not None and not 0.01 <= plan.steady_band <= 20:
+        problems.append(f"[steady_state] max_variation_K = {plan.steady_band:g}: use 0.01 … 20 K")
+    if plan.steady_average > plan.steady_window / 10:
+        problems.append(f"[steady_state] average_s ({plan.steady_average:g} s) must be at most a tenth of "
+                        f"window_h ({plan.steady_window / 3600:g} h)")
 
     # [[stage]]
     stages = data.get("stage", [])
@@ -291,16 +299,19 @@ def load_plan(path):
                 problems.append("[end]: more than one thermocouple is named T_amb ("
                                 + ", ".join(f"CH{c}" for c in found) + ")")
         top = number(end.get("max_C", 40.0), "[end] max_C")
-        margin = number(end.get("setpoint_margin_K", 5.0), "[end] setpoint_margin_K")
-        if margin is not None and not 0.5 <= margin <= 30:
-            problems.append(f"[end] setpoint_margin_K = {margin:g}: use 0.5 … 30 K")
-            margin = None
+        offset = number(end.get("setpoint_offset_K", 5.0), "[end] setpoint_offset_K")
+        if offset is not None and not 0 <= offset <= 20:
+            problems.append(f"[end] setpoint_offset_K = {offset:g}: use 0 … 20 K")
+            offset = None
+        if "setpoint_margin_K" in end:
+            problems.append("[end] setpoint_margin_K is no longer used: the Unistat is set to T_amb + "
+                            "setpoint_offset_K (default 5 K). Remove that line.")
         if top is not None and plan.limit is not None and top >= plan.limit:
             problems.append(f"[end] max_C ({top:g}) must be below the upper trip limit t_max ({plan.limit:g})")
         if amb is not None and len(plan.channels) < 2:
             problems.append("[end]: there must be at least one thermocouple besides T_amb")
-        if amb is not None and top is not None and margin is not None:
-            u = {"kind": "end", "ambient": amb, "max": top, "margin": margin}
+        if amb is not None and top is not None and offset is not None:
+            u = {"kind": "end", "ambient": amb, "max": top, "offset": offset}
             plan.stages.append(Stage(len(plan.stages) + 1, str(end.get("name", "End: temperature stabilisation")),
                                      {}, None, u))
 
@@ -458,7 +469,8 @@ class StageRunner:
     #===========================================================
 
     def check(self, state, rates_fn, now=None):
-        """(met, progress text). state = {ch: °C}; rates_fn(window, average) -> {ch: (K/h or None, span s)}.
+        """(met, progress text). state = {ch: °C};
+        rates_fn(window, average, channels) -> {ch: (band K or None, covered s)} (GraphtecInterface.variation).
         When met, self.met_text says which condition ended the stage."""
         now = now or time.time()
         met, text, which = self._check(self.stage.until, state, rates_fn, self.elapsed(now))
@@ -499,41 +511,26 @@ class StageRunner:
             now_text = f"{v:.2f}" if v is not None else "-"
             return met, f"CH{u['sensor']} {now_text} °C (waiting for {u['kind']} {u['value']:g} °C)", until_text(u)
 
-        # steady state: a full window inside this stage, then |rate| below the limit on every sensor
+        # steady state: a full window inside this stage, then on every sensor the 1-minute means of the
+        # whole window lie within the band (max - min < steady_band)
         plan = self.plan
-        need = plan.steady_window + plan.steady_average
+        need = plan.steady_window
         if elapsed < need:
             return False, f"steady state can be judged in {_hm(need - elapsed)}", until_text(u)
-        rates = rates_fn(plan.steady_window, plan.steady_average)
-        ok = [c for c in u["sensors"] if rates.get(c, (None, 0))[0] is not None
-              and abs(rates[c][0]) < plan.steady_max_rate and rates[c][1] >= 0.95 * plan.steady_window]
-        return len(ok) == len(u["sensors"]), f"steady on {len(ok)}/{len(u['sensors'])} sensors", until_text(u)
+        bands = rates_fn(plan.steady_window, plan.steady_average, u["sensors"])
+        ok, shown = [], []
+        for c in u["sensors"]:
+            band, covered = bands.get(c, (None, 0))
+            if band is not None and band < plan.steady_band and covered >= 0.95 * plan.steady_window:
+                ok.append(c)
+            shown.append(f"CH{c} " + ("no data" if band is None else f"{band:.2f} K"))
+        text = (f"steady on {len(ok)}/{len(u['sensors'])} sensors ({', '.join(shown)}; "
+                f"band < {plan.steady_band:g} K over {plan.steady_window / 3600:g} h)")
+        return len(ok) == len(u["sensors"]), text, until_text(u)
 
 
-END_RECHECK_S = 600.0   # s, the [end] setpoint is reconsidered at most this often
-
-
-def end_setpoint(u, state):
-    """[end] stage: (mode, setpoint °C, reason) from where the sensors are now, or None if all are already
-    inside (T_amb, max_C) or T_amb has no reading.
-      some sensor at/below T_amb only     -> "warm": max_C - margin (warm up fast, stays below max_C)
-      some sensor at/above max_C only     -> "cool": T_amb (cool down, stays above T_amb)
-      both                                -> "both": halfway between T_amb and max_C"""
-    amb = state.get(u["ambient"])
-    if amb is None:
-        return None
-    vals = [v for c, v in state.items() if c != u["ambient"] and v is not None]
-    cold = [v for v in vals if v <= amb]
-    hot = [v for v in vals if v >= u["max"]]
-    if cold and hot:
-        return "both", round((amb + u["max"]) / 2, 1), (f"sensors both below T_amb ({min(cold):.1f} °C) and "
-                                                         f"above {u['max']:g} °C ({max(hot):.1f} °C): halfway")
-    if hot:
-        return "cool", round(amb, 1), f"a sensor is above {u['max']:g} °C ({max(hot):.1f} °C): cool to T_amb"
-    if cold:
-        return "warm", u["max"] - u["margin"], (f"a sensor is below T_amb ({min(cold):.1f} °C): warm to "
-                                                 f"{u['max']:g} °C - {u['margin']:g} K")
-    return None
+END_CHECK_S = 600.0    # s, the [end] stage reads T_amb this often and moves the setpoint with it
+END_DEADBAND_K = 0.2   # K, smaller changes of T_amb + offset are not sent to the Unistat
 
 
 def _hm(seconds):

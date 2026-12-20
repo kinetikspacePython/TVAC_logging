@@ -1,4 +1,4 @@
-# TVAC logging (TVAC monitor) v2026.0.3
+# TVAC logging (TVAC monitor) v2026.0.4
 
 GUI for TVAC tests. It reads thermocouples from a **Graphtec GL840** and controls a **Rigol DP832** power supply (heaters) and a **Huber Unistat** (compressor). It trips everything OFF outside the trip limits and logs every test to an SQLite database. It can also run a whole test from a test settings file, stage by stage.
 
@@ -83,7 +83,7 @@ On the Unistat's Pilot ONE, set **Interfaces > Ethernet > Remote Access = Always
 ### End conditions (`until`)
 
 ```toml
-until = { steady_state = [18, 20] }         # |rate| < max_rate_K_per_h over window_h on these sensors
+until = { steady_state = [18, 20] }         # steady state on these sensors, see below
 until = { duration_h = 2 }                  # also duration_min, duration_s
 until = { sensor = 12, above = 25.0 }       # or below
 until = "manual"                            # only Next stage ends it
@@ -91,16 +91,27 @@ until = { any = [ {...}, {...} ] }          # whichever comes first
 until = { all = [ {...}, {...} ] }          # all at the same time
 ```
 
+### Steady state
+
+The steady-state check follows ECSS-E-ST-31C, clause 3.2.1.32: the temperature variation over a defined period is below a defined value. In the GUI, for **each** sensor listed in `steady_state`:
+
+- the temperatures are averaged into **1-minute means** (`average_s = 60`), which keeps single noisy readings out;
+- over the **last 5 h** (`window_h = 5`), the band of those means (**max − min**) must be **below 0.5 K** (`max_variation_K = 0.5`).
+
+The check starts once the stage has run for 5 h, and it needs readings for at least 90 % of the minutes in the window. The stage ends the first moment every listed sensor is inside its band. The stage row shows the band of each sensor, for example "CH18 0.32 K, CH20 0.61 K; band < 0.5 K over 5 h".
+
+Test-plan wording that matches the GUI:
+
+> Each plateau shall be held until thermal steady state is reached, defined as a variation (max − min) of the 1-minute mean temperature of each sensor T1 … Tn of less than 0.5 K over the last 5 hours.
+
+Older test files with `max_rate_K_per_h = 0.1` still load. The GUI turns that value into a band: 0.1 K/h × 5 h = 0.5 K.
+
 ### End stage for venting (`[end]`, optional)
 
 The `[end]` stage runs after the last stage:
 
 - All power supply outputs go OFF.
-- The Unistat setpoint follows where the sensors are:
-  - a sensor below T_amb: `max_C − setpoint_margin_K` (35 °C)
-  - a sensor above `max_C`: T_amb
-  - sensors on both sides: halfway between the two
-- The setpoint changes at most every 10 min, and temperature control stays ON.
+- The Unistat is set to **T_amb + 5 °C** (`setpoint_offset_K = 5`), but never above `max_C` (40 °C), with T_amb read when the stage starts. Every 10 min the GUI reads T_amb again and moves the setpoint to the new T_amb + 5 °C, up or down, still at most `max_C`. Changes under 0.2 K are skipped, and temperature control stays ON.
 - The banner is **orange, "DO NOT VENT"**, until every sensor except T_amb is above the current T_amb reading and below `max_C`.
 - Then the banner turns **blue, "TEST COMPLETE: VENTING ALLOWED"**, and the test ends.
 
@@ -138,12 +149,13 @@ To use a camera on another PC, run `py camera_server.py` on that PC. Then set `[
 The version is in `core/__init__.py` (`__version__`) and is shown in the window title. Tag each release in git with the same name:
 
 ```powershell
-git tag -a v2026.0.3 -m "stages, Unistat control, end stage"
-git push origin v2026.0.3
+git tag -a v2026.0.4 -m "steady state as a 0.5 K band over 5 h, README"
+git push origin v2026.0.4
 ```
 
 | Version | Main changes |
 |---|---|
+| v2026.0.4 | Steady state as an ECSS-style band: max − min of the 1-minute means < 0.5 K over the last 5 h (`max_variation_K`). `[end]` stage: Unistat at T_amb + 5 °C (`setpoint_offset_K`), at most `max_C`. README added. |
 | v2026.0.3 | `core/` layout and `main.py`. Huber Unistat in the GUI with its own driver repo. Upper and lower trip limits, both required. A trip switches off all outputs and the Unistat. Test settings files with stages, `any` / `all` conditions, heater power regulation (±1 %), Pause / Resume / Next stage. Compressor minimum ON/OFF times, check that the Unistat really started, Clear warning button. Load test file before Start test. 5 s hold between stages. `[end]` venting stage. Faster plots on long tests. |
 | v2026.0.2 | `tvac_gui` layout, names in settings.toml, TVAC_records, °C/h with 3 decimals |
 | v2026.0.1 | earlier version |

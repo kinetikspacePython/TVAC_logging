@@ -47,11 +47,13 @@ current = 1.5                     # A, current limit
 ovp = 28.0                        # V, over-voltage protection: the voltage never goes above 95 % of it
 ocp = 1.6                         # A, over-current protection
 
-[steady_state]                    # used by  until = { steady_state = [...] }
-window_h = 5.0                    # compare the mean of the last minute with the same minute this long ago
-average_s = 60                    # length of that "minute"
-max_rate_K_per_h = 0.1            # steady when |rate| < this on EVERY listed sensor (0.5 K in 5 h)
-# The check starts only after one full window inside the stage (here 5 h + 1 min).
+[steady_state]                    # used by  until = { steady_state = [...] }   (ECSS-E-ST-31C 3.2.1.32)
+window_h = 5.0                    # h, the period looked at: always the LAST window_h hours
+average_s = 60                    # s, temperatures are averaged over this ("1-minute means") to keep noise out
+max_variation_K = 0.5             # K, steady when, on EVERY listed sensor, all 1-minute means of the last
+                                  #    window_h lie within this band (max - min < 0.5 K over 5 h)
+# The check starts only after one full window inside the stage (here 5 h), and needs readings for
+# at least 90 % of the minutes. (Older files with max_rate_K_per_h = 0.1 still work: band = 0.1 x 5 h.)
 
 # ---------------------------------------------------------------------------
 #   STAGES, in order. Each one:
@@ -96,11 +98,9 @@ until = { all = [ { sensor = 12, above = 30.0 }, { sensor = 20, above = 30.0 }] 
 
 # ---------------------------------------------------------------------------
 #   [end]  (optional): a last stage for safe venting, after the stages above.
-#   All power supply outputs OFF; the Unistat setpoint follows the sensors:
-#     a sensor below T_amb            -> max_C - setpoint_margin_K (warm up)
-#     a sensor above max_C            -> T_amb (cool down)
-#     sensors on both sides           -> halfway between T_amb and max_C
-#   (changed at most every 10 min; temperature control stays ON).
+#   All power supply outputs OFF; the Unistat setpoint = T_amb + setpoint_offset_K (at most max_C),
+#   with T_amb read when the stage starts and again every 10 min: the setpoint follows T_amb
+#   up or down (changes under 0.2 K are skipped; temperature control stays ON).
 #   The window shows "DO NOT VENT" until EVERY sensor except T_amb is above the
 #   current T_amb reading and below max_C, then "TEST COMPLETE: VENTING ALLOWED".
 #   Needs a thermocouple named "T_amb" in [thermocouples] (e.g. 17 = "T_amb"),
@@ -108,5 +108,5 @@ until = { all = [ { sensor = 12, above = 30.0 }, { sensor = 20, above = 30.0 }] 
 # ---------------------------------------------------------------------------
 # [end]
 # max_C = 40.0                    # °C, every sensor must be below this before venting
-# setpoint_margin_K = 5.0         # K, warm-up setpoint = max_C - this (here 35 °C)
+# setpoint_offset_K = 5.0         # K, Unistat setpoint = T_amb + this
 # ambient_sensor = 17             # only if the T_amb channel is not named "T_amb"
