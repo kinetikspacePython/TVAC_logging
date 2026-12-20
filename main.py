@@ -35,6 +35,7 @@ How this file is organised (top to bottom):
     Every second    tick(): read, failsafe, stages, update the window
     Closing         confirm, switch everything off
 """
+import math
 import time
 import queue
 import sqlite3
@@ -53,8 +54,9 @@ from core.devices.unistat_interface import UnistatInterface
 from core.failsafe import Failsafe
 from core.devices.camera_interface import Camera, cv2
 from core.datalog import DataLog, todays_databases, describe
-from core.widgets import Tile, button, NumberBox, LimitField, Alarm, PALETTE, PSU_COLORS, VIEW_SPANS
-from core.stages import load_plan, PlanError, StageRunner, PowerRegulator
+from core.widgets import Tile, button, NumberBox, LimitField, Alarm, PlotHistory, PALETTE, PSU_COLORS, VIEW_SPANS
+from core import __version__
+from core.stages import load_plan, PlanError, StageRunner, PowerRegulator, end_setpoint, END_RECHECK_S
 
 
 UNITS = {"s": 1, "min": 60, "h": 3600}                       # units of the °C/h window
@@ -78,13 +80,14 @@ class TvacMonitor(QtWidgets.QMainWindow):
         self.regulator = PowerRegulator()                    # heater power (W) of the running stage
         self.stage_progress = ""
         self.ended_text = ""                                 # how the last test with stages ended
+        self.end_mode, self.end_changed = None, 0.0           # [end] stage: which side the setpoint was chosen for
+        self.vent_ok = False                                 # [end] stage met: blue "venting allowed" banner
 
         # data for the window
         self.psu_real = {ch: None for ch in RIGOL_CHANNELS}  # what the Rigol reports
-        self.times = []
-        self.tdata = {ch: [] for ch in TC_CHANNELS}
-        self.pdata = {ch: [] for ch in RIGOL_CHANNELS}
-        self.udata = {"internal": [], "setpoint": []}        # Unistat lines in the temperature plot
+        # plot history: thermocouple channels (int keys), "psu<ch>" and "uni_<key>" (Unistat lines)
+        self.history = PlotHistory(list(TC_CHANNELS) + [f"psu{ch}" for ch in RIGOL_CHANNELS]
+                                   + ["uni_internal", "uni_setpoint"])
         self.uni_values, self.uni_age = {}, float("inf")     # latest Unistat readings
         self.tc_shown = {ch: True for ch in TC_CHANNELS}     # click a thermocouple tile to hide/show its line
         self.last_state = {ch: None for ch in TC_CHANNELS}
@@ -110,7 +113,7 @@ class TvacMonitor(QtWidgets.QMainWindow):
     #===========================================================
 
     def _build_window(self):
-        self.setWindowTitle("TVAC monitor")
+        self.setWindowTitle(f"TVAC monitor {__version__}")
         self.resize(1500, 900)
         central = QtWidgets.QWidget()
         self.setCentralWidget(central)
@@ -499,6 +502,9 @@ class TvacMonitor(QtWidgets.QMainWindow):
             p.getViewBox().setAutoVisible(y=True)
             # zooming or dragging by hand switches the view to "Manual" (stops following)
             p.getViewBox().sigRangeChangedManually.connect(lambda *_: self.view.setCurrentText("Manual"))
+        # in Manual view the lines are redrawn for the new range at once (otherwise at the next second)
+        self.tplot.sigXRangeChanged.connect(lambda *_: self.redraw_curves() if self.view.currentText() == "Manual"
+                                            else None)
 
         box.addWidget(self.tplot)
         box.addWidget(self.pplot)
@@ -962,11 +968,11 @@ class TvacMonitor(QtWidgets.QMainWindow):
         # plot lines: remove old ones, add new ones (with an empty past)
         for ch in removed:
             self.tplot.removeItem(self.tcurves.pop(ch))
-            self.tdata.pop(ch, None)
+            self.history.remove_key(ch)
             self.tc_shown.pop(ch, None)
         for ch in added:
             self._add_curve(ch)
-            self.tdata[ch] = [float("nan")] * len(self.times)
+            self.history.add_key(ch)
             self.tc_shown[ch] = True
 
         self.refresh_legend()
@@ -1282,6 +1288,7 @@ class TvacMonitor(QtWidgets.QMainWindow):
             return
         ev.info("Test started: thermocouple channels, power supply settings and failsafe channels locked")
         self.ended_text = ""
+        self.vent_ok = False
         if plan:
             self.runner = StageRunner(plan)
             ev.info(f"Test \"{plan.name}\" from {plan.path.name}: {len(plan.stages)} stage(s)")
@@ -1358,6 +1365,7 @@ class TvacMonitor(QtWidgets.QMainWindow):
             return
         self.apply_plan(plan)
         self.plan = plan
+        self.vent_ok = False
         ev.info(f"Test file {plan.path.name} loaded: \"{plan.name}\", {len(plan.stages)} stage(s). "
                 f"Channels and power supply settings locked until you unload it.")
         self.tick()
@@ -1422,6 +1430,9 @@ class TvacMonitor(QtWidgets.QMainWindow):
     def apply_stage_outputs(self, force_unistat=False):
         """Switches the heaters and the Unistat as the running stage says. Pauses if something refuses."""
         st, n = self.runner.stage, self.runner.stage.number
+        if st.is_end:
+            self.apply_end_stage(st)
+            return
         targets = {ch: w for ch, w in st.power.items() if w > 0}
         for ch in self.plan.failsafe_channels:
             if ch not in targets and self.rigol.cmd.get(ch):
@@ -1441,6 +1452,46 @@ class TvacMonitor(QtWidgets.QMainWindow):
         self.regulator.set_targets(targets, self.plan.power_tolerance)
         if st.setpoint is not None:
             self.unistat.request_on(st.setpoint, f"stage {n}", force=force_unistat)  # else waits min_off_s
+
+    #===========================================================
+
+    def apply_end_stage(self, st):
+        """[end] stage: every power supply output OFF, Unistat setpoint from where the sensors are."""
+        u = st.until
+        self.regulator.clear()
+        if any(self.rigol.cmd.get(ch) for ch in RIGOL_CHANNELS):
+            self.rigol.all_off()
+        state, _, _ = self.gl.readings()
+        if state.get(u["ambient"]) is None:
+            self.pause_run(f"no reading from T_amb (CH{u['ambient']}) to choose the Unistat setpoint")
+            return
+        ev.info("END STAGE: all power supply outputs OFF. Waiting for temperature stabilisation: "
+                "DO NOT VENT the TVAC.")
+        self.end_mode, self.end_changed = None, 0.0
+        self.update_end_setpoint(st, state, first=True)
+
+    #===========================================================
+
+    def update_end_setpoint(self, st, state, first=False):
+        """[end] stage, every second: changes the Unistat setpoint only when the sensors are on a different side
+        than when it was last chosen, and at most every END_RECHECK_S. Temperature control stays ON
+        throughout, so the compressor minimum ON / OFF times are not touched."""
+        u = st.until
+        choice = end_setpoint(u, state)
+        if choice is None:
+            if not first:
+                return                                       # all inside (or no T_amb): keep what is set
+            choice = ("warm", u["max"] - u["margin"], "all sensors already inside the range")
+        mode, setpoint, reason = choice
+        if not first and (mode == self.end_mode or time.time() - self.end_changed < END_RECHECK_S):
+            return
+        self.end_mode, self.end_changed = mode, time.time()
+        if setpoint == st.setpoint:
+            return
+        st.setpoint = setpoint
+        amb = state.get(u["ambient"])
+        ev.info(f"END STAGE: Unistat setpoint {setpoint:g} °C ({reason}; T_amb {amb:.2f} °C)")
+        self.unistat.request_on(setpoint, f"stage {st.number}")
 
     #===========================================================
 
@@ -1483,8 +1534,12 @@ class TvacMonitor(QtWidgets.QMainWindow):
             return
         nxt = ("end the test (all outputs OFF, Unistat temperature control OFF, log saved)" if r.is_last
                else f"start stage {r.stage.number + 1}: {self.plan.stages[r.index + 1].summary()}")
-        answer = QtWidgets.QMessageBox.question(
-            self, "Next stage", f"End stage {r.stage.number} \"{r.stage.name}\" now and {nxt}?")
+        question = f"End stage {r.stage.number} \"{r.stage.name}\" now and {nxt}?"
+        if r.stage.is_end:
+            question = ("End the test now (Unistat temperature control OFF, log saved)?\n\n"
+                        "The temperatures have NOT stabilised yet. Do not vent the TVAC until every sensor "
+                        "is above T_amb and below the end limit.")
+        answer = QtWidgets.QMessageBox.question(self, "Next stage", question)
         if answer != QtWidgets.QMessageBox.StandardButton.Yes:
             return
         ev.info(f"STAGE {r.stage.number} ended by operator (Next stage)")
@@ -1504,14 +1559,43 @@ class TvacMonitor(QtWidgets.QMainWindow):
                 self.pause_run("the Unistat did not take the stage setting")
         if r is None or r.state != "running" or self.failsafe.tripped:
             return
-        self.regulate(psu)
+        self.regulate(psu)                                   # also during the hold: the stage's power is kept
+        if r.holding:                                        # condition met: finished stage's settings held
+            left = r.hold_left()
+            if left > 0:
+                self.stage_progress = (f"<b>{r.met_text} reached</b>, stage {r.stage.number + 1} starts in "
+                                       f"{math.ceil(left):.0f} s (settings of stage {r.stage.number} held)")
+                return
+            self.stage_progress = "starting"
+            self.enter_stage(r.index + 1)
+            return
+        if r.stage.is_end and r.stage.setpoint is not None:
+            self.update_end_setpoint(r.stage, state)
         met, self.stage_progress = r.check(state, self.gl.rates)
         if not met:
             return
-        ev.info(f"STAGE {r.stage.number} done: {r.met_text} reached")
-        if r.is_last:
+        if r.is_last and r.stage.is_end:
+            ev.info(f"STAGE {r.stage.number} done: {r.met_text}. TEST COMPLETE: the TVAC can be vented.")
+            self.finish_test("test complete, the TVAC can be vented")
+            self.vent_ok = True
+            self.ended_text = ("<span style='color:#2e7d32'><b>TEST COMPLETE: the TVAC can be vented.</b></span> "
+                               + self.ended_text)
+            box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Icon.Information, "Test complete",
+                                        "Test complete: all sensors are above T_amb and below the end limit.\n\n"
+                                        "You can proceed with venting the TVAC.", parent=self)
+            box.setModal(False)
+            box.show()
+        elif r.is_last:
+            ev.info(f"STAGE {r.stage.number} done: {r.met_text} reached")
             self.finish_test("all stages done")
+        elif self.plan.stage_hold > 0:
+            ev.info(f"STAGE {r.stage.number} done: {r.met_text} reached. Stage {r.stage.number + 1} starts in "
+                    f"{self.plan.stage_hold:g} s; until then the settings of stage {r.stage.number} stay as they are")
+            r.begin_hold()
+            self.stage_progress = (f"<b>{r.met_text} reached</b>, stage {r.stage.number + 1} starts in "
+                                   f"{self.plan.stage_hold:g} s (settings of stage {r.stage.number} held)")
         else:
+            ev.info(f"STAGE {r.stage.number} done: {r.met_text} reached")
             self.enter_stage(r.index + 1)
 
     #===========================================================
@@ -1667,26 +1751,45 @@ class TvacMonitor(QtWidgets.QMainWindow):
     #===========================================================
 
     def update_plots(self, now, state, psu):
-        self.times.append(now)
-        for ch in TC_CHANNELS:
-            self.tdata[ch].append(state[ch] if state[ch] is not None else float("nan"))
-            self.tcurves[ch].setData(self.times, self.tdata[ch], connect="finite")
+        """Adds this second to the plot history, moves the view, then draws only what is in view."""
+        values = {ch: state[ch] for ch in TC_CHANNELS}
         for ch in RIGOL_CHANNELS:
             _, v, a = psu[ch]
-            self.pdata[ch].append(v * a if v is not None and a is not None else float("nan"))
-            self.pcurves[ch].setData(self.times, self.pdata[ch], connect="finite")
-        for key, curve in self.ucurves.items():
-            v = self.uni_values.get(key) if self.uni_age < 3 * UNISTAT_PERIOD + 2 else None
-            self.udata[key].append(v if v is not None else float("nan"))
-            curve.setData(self.times, self.udata[key], connect="finite")
+            values[f"psu{ch}"] = v * a if v is not None and a is not None else None
+        fresh = self.uni_age < 3 * UNISTAT_PERIOD + 2
+        for key in self.ucurves:
+            values[f"uni_{key}"] = self.uni_values.get(key) if fresh else None
+        self.history.append(now, values)
 
         mode = self.view.currentText()
         if mode != "Manual":
             span = VIEW_SPANS[mode]
-            start = self.times[0] if span is None else max(self.times[0], now - span)
+            first = self.history.first_time()
+            start = first if span is None else max(first, now - span)
             self.tplot.setXRange(start, now + 1, padding=0.02)
+        self.redraw_curves()
+        if mode != "Manual":
             self.tplot.enableAutoRange(axis="y")
             self.pplot.enableAutoRange(axis="y")
+
+    #===========================================================
+
+    def redraw_curves(self):
+        """Gives every line only the samples in view (thinned if there are very many)."""
+        h = self.history
+        if not h.n:
+            return
+        x0, x1 = self.tplot.getViewBox().viewRange()[0]
+        keys = ([ch for ch in self.tcurves if ch in h.y] + [f"psu{ch}" for ch in self.pcurves]
+                + [f"uni_{key}" for key in self.ucurves])
+        t, ys = h.view(h.window(x0, x1), keys)
+        for ch, curve in self.tcurves.items():
+            if ch in ys:
+                curve.setData(t, ys[ch], connect="finite")
+        for ch, curve in self.pcurves.items():
+            curve.setData(t, ys[f"psu{ch}"], connect="finite")
+        for key, curve in self.ucurves.items():
+            curve.setData(t, ys[f"uni_{key}"], connect="finite")
 
     #===========================================================
 
@@ -1828,8 +1931,15 @@ class TvacMonitor(QtWidgets.QMainWindow):
             r = self.runner
             text += (f"  -  STAGE {r.stage.number}/{len(self.plan.stages)}" if r.state == "running"
                      else "  -  STAGES PAUSED")
+            if r.stage.is_end and bg == "#2e7d32":          # only when nothing more urgent is shown
+                bg = "#ef6c00"
+                text = f"DO NOT VENT  -  waiting for temperature stabilisation  -  {text}"
+            elif r.stage.is_end:
+                text += "  -  DO NOT VENT"
         elif self.datalog.active:
             text += "  -  TEST RUNNING"
+        elif self.vent_ok and bg == "#2e7d32":
+            bg, text = "#1565c0", f"TEST COMPLETE: VENTING ALLOWED  -  {text}"
         self.banner.setText(text)
         self.banner.setStyleSheet(f"background:{bg}; color:white; border-radius:8px;")
 
@@ -1918,6 +2028,13 @@ class TvacMonitor(QtWidgets.QMainWindow):
         head = f"<b>{self.plan.name}</b> &nbsp; Stage <b>{st.number}/{n}</b> \"{st.name}\""
         if r.state == "paused":
             body = f"<span style='color:#c62828'><b>PAUSED</b>: {r.pause_reason}</span>"
+            if st.is_end:
+                body += "<br><span style='color:#c62828'><b>Do not vent the TVAC.</b></span>"
+        elif st.is_end:
+            uni = "-" if st.setpoint is None else f"{st.setpoint:g} °C"
+            body = (f"<span style='color:#ef6c00'><b>Waiting for temperature stabilisation: DO NOT VENT the TVAC"
+                    f"</b></span><br>Unistat {uni} &nbsp;·&nbsp; {self.stage_progress} &nbsp;·&nbsp; "
+                    f"waiting {self.duration_text(r.elapsed())}")
         else:
             body = (f"until {st.until_text()} &nbsp;·&nbsp; {self.stage_progress} &nbsp;·&nbsp; "
                     f"stage running {self.duration_text(r.elapsed())}")
@@ -2024,6 +2141,7 @@ class TvacMonitor(QtWidgets.QMainWindow):
 def build():
     app = pg.mkQApp("TVAC monitor")
     win = TvacMonitor()
+    ev.info(f"TVAC monitor {__version__}")
     ev.info(f"Drivers: GL840 {DRIVER_VERSIONS['graphtec']}, Rigol {DRIVER_VERSIONS['rigol']}, "
             f"Huber {DRIVER_VERSIONS['huber']}")
     ev.info("Trip limits are empty: set both (Failsafe box) or press Load test file.")

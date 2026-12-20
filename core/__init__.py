@@ -12,3 +12,5 @@ TVAC GUI building blocks. Start the GUI with main.py, not from here.
         unistat_interface.py         Huber Unistat: connect, readings, setpoint and temperature control ON/OFF
         camera_interface.py          USB camera or camera_server.py stream, snapshots
 """
+
+__version__ = "v2026.0.3"          # also the git tag of this version

@@ -155,22 +155,23 @@ class GraphtecInterface:
             return result
         window = self.rate_window if window is None else window
         avg = min(RATE_AVERAGE if average is None else average, window / 2)
+        # Only the two minutes are looked at (found by binary search in the sorted times), so this costs
+        # the same with 1 h or 24 h of readings kept.
         t_all = self._t[:self._n]
+        t_last = t_all[-1]
+        old_end = max(t_last - window, t_all[0] + avg)                # end of the old minute
+        i_new = int(np.searchsorted(t_all, t_last - avg))              # the last minute: i_new … end
+        i_old0 = int(np.searchsorted(t_all, old_end - avg))            # the minute one window earlier
+        i_old1 = int(np.searchsorted(t_all, old_end, side="right"))
         for ch in TC_CHANNELS:
-            v = self._v[:self._n, ch - 1]
-            ok = ~np.isnan(v)
-            if ok.sum() < 2:
+            v_new, v_old = self._v[i_new:self._n, ch - 1], self._v[i_old0:i_old1, ch - 1]
+            ok_new, ok_old = ~np.isnan(v_new), ~np.isnan(v_old)
+            if not ok_new.any() or not ok_old.any():
                 continue
-            tt, vv = t_all[ok], v[ok]
-            old_end = max(tt[-1] - window, tt[0] + avg)               # end of the old minute
-            new = tt >= tt[-1] - avg                                  # the last minute
-            old = (tt >= old_end - avg) & (tt <= old_end)              # the minute one window earlier
-            if not new.any() or not old.any():
-                continue
-            span = tt[new].mean() - tt[old].mean()                     # = window once there is enough data
+            span = t_all[i_new:][ok_new].mean() - t_all[i_old0:i_old1][ok_old].mean()   # = window with enough data
             if span < 1:
                 continue
-            result[ch] = (float((vv[new].mean() - vv[old].mean()) / span * 3600), span)
+            result[ch] = (float((v_new[ok_new].mean() - v_old[ok_old].mean()) / span * 3600), span)
         return result
 
     #===========================================================

@@ -4,7 +4,13 @@ Test settings file and test stages
 A test settings file (.toml) describes one whole test: thermocouples and their
 names, power supply settings, trip limits, the steady-state criterion and a
 list of STAGES. Each stage sets the heater power (W) and the Unistat setpoint
-and runs UNTIL a condition is met; then the next stage starts. After the last
+and runs UNTIL a condition is met; after a short hold (5 s by default, with the
+finished stage's settings unchanged) the next stage starts.
+
+An optional [end] section adds a last stage for safe venting: all power supply
+outputs OFF, Unistat setpoint chosen from where the sensors are (end_setpoint),
+until every other sensor is above the live T_amb reading and below max_C. Then the test is complete
+and the TVAC can be vented. After the last
 stage the window switches everything off, saves the log and ends the test.
 
 This file has no window code: the window applies what it decides.
@@ -38,7 +44,8 @@ class Stage:
         self.name = name
         self.power = power              # {rigol channel: W}; a channel not listed (or 0 W) is OFF
         self.setpoint = setpoint        # Unistat setpoint °C, or None = Unistat not touched
-        self.until = until              # {"kind": "steady_state" | "duration" | "above" | "below" | "manual", ...}
+        self.until = until              # {"kind": "steady_state" | "duration" | "above" | "below" | "manual" | "end", ...}
+        self.is_end = until.get("kind") == "end"   # the [end] stage: safe venting
 
     #===========================================================
 
@@ -48,6 +55,13 @@ class Stage:
     #===========================================================
 
     def summary(self):
+        if self.is_end:
+            u = self.until
+            uni = (f"Unistat {self.setpoint:g} °C" if self.setpoint is not None else
+                   f"Unistat {u['max'] - u['margin']:g} °C if sensors are below T_amb, T_amb if any is above "
+                   f"{u['max']:g} °C, halfway if both")
+            return (f"Stage {self.number} \"{self.name}\": all power supply outputs OFF, {uni}, "
+                    f"until {self.until_text()} (do not vent before)")
         heat = ", ".join(f"CH{ch} {w:g} W" for ch, w in self.power.items() if w > 0) or "heaters OFF"
         uni = f"Unistat {self.setpoint:g} °C" if self.setpoint is not None else "Unistat unchanged"
         return f"Stage {self.number} \"{self.name}\": {heat}, {uni}, until {self.until_text()}"
@@ -67,6 +81,8 @@ def until_text(u):
         return (f"{sec / 3600:g} h" if sec >= 3600 else f"{sec / 60:g} min" if sec >= 60 else f"{sec:g} s") + " elapsed"
     if u["kind"] in ("above", "below"):
         return f"CH{u['sensor']} {u['kind']} {u['value']:g} °C"
+    if u["kind"] == "end":
+        return f"all other sensors above T_amb (CH{u['ambient']}) and below {u['max']:g} °C"
     return "manual (Next stage)"
 
 
@@ -88,13 +104,14 @@ class Plan:
         self.steady_window = 5 * 3600.0  # s
         self.steady_average = 60.0       # s
         self.steady_max_rate = 0.1       # K/h
+        self.stage_hold = 5.0            # s between a stage's condition being met and the next stage starting
         self.stages = []
 
     #===========================================================
 
     @property
     def uses_unistat(self):
-        return any(st.setpoint is not None for st in self.stages)
+        return any(st.setpoint is not None or st.is_end for st in self.stages)
 
     #===========================================================
 
@@ -111,9 +128,15 @@ class Plan:
         lines.append(f"Heater power held within ±{self.power_tolerance:g} % of each stage's value")
         lines.append(f"Steady state: |rate| < {self.steady_max_rate:g} K/h over {self.steady_window / 3600:g} h "
                      f"({self.steady_average:g} s means)")
+        if self.stage_hold > 0 and len(self.stages) > 1:
+            lines.append(f"Between stages: {self.stage_hold:g} s hold with the finished stage's settings unchanged")
         lines += [st.summary() for st in self.stages]
-        lines.append("After the last stage: all power supply outputs OFF, Unistat temperature control OFF, "
-                     "log saved, test ended.")
+        if self.stages and self.stages[-1].is_end:
+            lines.append("When the end condition is met: test complete, the TVAC can be vented. "
+                         "Unistat temperature control OFF, log saved, test ended.")
+        else:
+            lines.append("After the last stage: all power supply outputs OFF, Unistat temperature control OFF, "
+                         "log saved, test ended.")
         return "\n".join(lines)
 
 
@@ -145,6 +168,12 @@ def load_plan(path):
     plan.name = str(data.get("test", {}).get("name", "")).strip()
     if not plan.name:
         problems.append('[test] name is missing (e.g. name = "Bearing conductance, run 1")')
+    if "hold_between_stages_s" in data.get("test", {}):
+        hold = number(data["test"]["hold_between_stages_s"], "[test] hold_between_stages_s")
+        if hold is not None and not 0 <= hold <= 600:
+            problems.append(f"[test] hold_between_stages_s = {hold:g}: use 0 … 600 s")
+        elif hold is not None:
+            plan.stage_hold = hold
 
     # [failsafe]
     fs = data.get("failsafe", {})
@@ -241,6 +270,40 @@ def load_plan(path):
         until = _read_until(st.get("until"), where, plan, problems)
         plan.stages.append(Stage(i, name, power, setpoint, until))
 
+    # [end]  (optional): last stage for safe venting
+    if "end" in data:
+        end = data["end"]
+        if not isinstance(end, dict):
+            problems.append("[end] must be a section ([end] on its own line, then its settings)")
+            end = {}
+        if "ambient_sensor" in end:
+            amb = end["ambient_sensor"]
+            if isinstance(amb, bool) or not isinstance(amb, int) or amb not in plan.channels:
+                problems.append(f"[end] ambient_sensor = {amb!r}: must be one of the [thermocouples] channels")
+                amb = None
+        else:
+            found = [c for c in plan.channels if plan.names.get(c, "").strip().lower() == "t_amb"]
+            amb = found[0] if len(found) == 1 else None
+            if not found:
+                problems.append('[end] needs a thermocouple named "T_amb" in [thermocouples] '
+                                '(or ambient_sensor = <channel> in [end])')
+            elif len(found) > 1:
+                problems.append("[end]: more than one thermocouple is named T_amb ("
+                                + ", ".join(f"CH{c}" for c in found) + ")")
+        top = number(end.get("max_C", 40.0), "[end] max_C")
+        margin = number(end.get("setpoint_margin_K", 5.0), "[end] setpoint_margin_K")
+        if margin is not None and not 0.5 <= margin <= 30:
+            problems.append(f"[end] setpoint_margin_K = {margin:g}: use 0.5 … 30 K")
+            margin = None
+        if top is not None and plan.limit is not None and top >= plan.limit:
+            problems.append(f"[end] max_C ({top:g}) must be below the upper trip limit t_max ({plan.limit:g})")
+        if amb is not None and len(plan.channels) < 2:
+            problems.append("[end]: there must be at least one thermocouple besides T_amb")
+        if amb is not None and top is not None and margin is not None:
+            u = {"kind": "end", "ambient": amb, "max": top, "margin": margin}
+            plan.stages.append(Stage(len(plan.stages) + 1, str(end.get("name", "End: temperature stabilisation")),
+                                     {}, None, u))
+
     if problems:
         raise PlanError(f"{path.name} has {len(problems)} problem(s):\n  - " + "\n  - ".join(problems))
     return plan
@@ -331,7 +394,11 @@ class StageRunner:
 
     state: "running", "paused" (operator, trip or a refused output; reason in pause_reason) or "done".
     The condition clock restarts when a stage starts and on every resume, so steady state is always
-    judged on a full window inside the current stage."""
+    judged on a full window inside the current stage.
+
+    When a condition is met and another stage follows, the runner HOLDS for plan.stage_hold seconds
+    (hold_until set, state still "running"): the finished stage's outputs stay as they are, and the
+    next stage starts when the hold is over. Pause, Next stage or a new stage cancel the hold."""
 
     def __init__(self, plan):
         self.plan = plan
@@ -341,6 +408,7 @@ class StageRunner:
         self.stage_started = None        # time the stage (or its last resume) started
         self.met_text = ""               # which condition ended the stage (for the event log)
         self.met_since = None
+        self.hold_until = None           # time the next stage starts, while holding between stages
 
     #===========================================================
 
@@ -357,14 +425,27 @@ class StageRunner:
     def start_stage(self, index, now=None):
         self.index, self.state, self.pause_reason = index, "running", ""
         self.stage_started = now or time.time()
+        self.hold_until = None
 
     def pause(self, reason):
         if self.state == "running":
             self.state, self.pause_reason = "paused", reason
+            self.hold_until = None       # on Resume this stage starts again and must meet its condition again
 
     def resume(self, now=None):
         self.state, self.pause_reason = "running", ""
         self.stage_started = now or time.time()
+        self.hold_until = None
+
+    def begin_hold(self, now=None):
+        self.hold_until = (now or time.time()) + self.plan.stage_hold
+
+    @property
+    def holding(self):
+        return self.hold_until is not None
+
+    def hold_left(self, now=None):
+        return 0.0 if self.hold_until is None else max(self.hold_until - (now or time.time()), 0.0)
 
     def finish(self):
         self.state = "done"
@@ -397,6 +478,18 @@ class StageRunner:
             return all(r[0] for r in results), progress, until_text(u)
         if u["kind"] == "manual":
             return False, "waiting for Next stage", ""
+        if u["kind"] == "end":
+            amb = state.get(u["ambient"])
+            if amb is None:
+                return False, f"no reading from T_amb (CH{u['ambient']})", until_text(u)
+            others = [c for c in self.plan.channels if c != u["ambient"]]
+            out = [c for c in others if state.get(c) is None or not amb < state[c] < u["max"]]
+            text = (f"T_amb {amb:.2f} °C  |  {len(others) - len(out)}/{len(others)} sensors above T_amb "
+                    f"and below {u['max']:g} °C")
+            if out:
+                shown = [f"CH{c} " + ("-" if state.get(c) is None else f"{state[c]:.2f} °C") for c in out[:4]]
+                text += "  (waiting for " + ", ".join(shown) + (" …" if len(out) > 4 else "") + ")"
+            return not out, text, until_text(u)
         if u["kind"] == "duration":
             left = u["seconds"] - elapsed
             return left <= 0, f"{_hm(max(left, 0))} left", until_text(u)
@@ -415,6 +508,32 @@ class StageRunner:
         ok = [c for c in u["sensors"] if rates.get(c, (None, 0))[0] is not None
               and abs(rates[c][0]) < plan.steady_max_rate and rates[c][1] >= 0.95 * plan.steady_window]
         return len(ok) == len(u["sensors"]), f"steady on {len(ok)}/{len(u['sensors'])} sensors", until_text(u)
+
+
+END_RECHECK_S = 600.0   # s, the [end] setpoint is reconsidered at most this often
+
+
+def end_setpoint(u, state):
+    """[end] stage: (mode, setpoint °C, reason) from where the sensors are now, or None if all are already
+    inside (T_amb, max_C) or T_amb has no reading.
+      some sensor at/below T_amb only     -> "warm": max_C - margin (warm up fast, stays below max_C)
+      some sensor at/above max_C only     -> "cool": T_amb (cool down, stays above T_amb)
+      both                                -> "both": halfway between T_amb and max_C"""
+    amb = state.get(u["ambient"])
+    if amb is None:
+        return None
+    vals = [v for c, v in state.items() if c != u["ambient"] and v is not None]
+    cold = [v for v in vals if v <= amb]
+    hot = [v for v in vals if v >= u["max"]]
+    if cold and hot:
+        return "both", round((amb + u["max"]) / 2, 1), (f"sensors both below T_amb ({min(cold):.1f} °C) and "
+                                                         f"above {u['max']:g} °C ({max(hot):.1f} °C): halfway")
+    if hot:
+        return "cool", round(amb, 1), f"a sensor is above {u['max']:g} °C ({max(hot):.1f} °C): cool to T_amb"
+    if cold:
+        return "warm", u["max"] - u["margin"], (f"a sensor is below T_amb ({min(cold):.1f} °C): warm to "
+                                                 f"{u['max']:g} °C - {u['margin']:g} K")
+    return None
 
 
 def _hm(seconds):

@@ -35,21 +35,6 @@ rate_average_s = 60.0             # s, °C/h compares the mean of the last minut
                                   #    same minute rate_window_s earlier
 
 [graphtec.names]                  # thermocouple names; right-click a tile in the window to rename
-1 = "T1 bearing inner ring"
-2 = "T2 bearing outer ring"
-3 = "T3 shaft"
-4 = "T4 housing"
-5 = "T5 heater plate"
-6 = "T6 cold plate"
-7 = "T7 chamber shroud"
-11 = "Heater"
-12 = "Plate bot"
-13 = "top surface"
-14 = "back tvac"
-15 = "left tvac"
-16 = "right tvac"
-18 = "output"
-20 = "input"
 # 14 = "bearing inner ring"       (the window writes this block itself when you rename a channel)
 
 [rigol]
@@ -103,6 +88,8 @@ ip = "192.168.178.123"
 port = 8101                       # PB commands; on the Pilot ONE: Interfaces > Ethernet > Remote Access = Always On
 period_s = 2.0                    # s between reads
 retry_s = 5.0                     # s between reconnect tries after the connection dropped
+min_on_s = 300                    # s, temperature control stays ON at least this long before a stop switches it OFF
+min_off_s = 300                   # s, stays OFF at least this long before a stage switches it ON again
 
 [logging]
 data_dir = "TVAC_records"         # Start test saves to <data_dir>/TVAC_test_DDMMYYYY/TVAC_test_DDMMYYYY_hhmmss.db

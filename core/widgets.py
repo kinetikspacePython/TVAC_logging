@@ -4,6 +4,9 @@ Small widgets
 Coloured tiles, buttons, colours and the alarm sound used by the window.
 """
 import threading
+import warnings
+
+import numpy as np
 
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
@@ -134,6 +137,73 @@ class NumberBox(QtWidgets.QDoubleSpinBox):
 
     def wheelEvent(self, event):
         event.ignore()                           # scrolling the panel never changes a value
+
+
+class PlotHistory:
+    """Everything the plots have shown since the window opened, in numpy arrays that grow by doubling.
+    The plots only get the part in view (window()), so drawing costs the same after 1 h or after 3 days.
+    Keys are plot lines (thermocouple channel, "psu1", "uni_internal", ...); a missing value is NaN."""
+
+    MAX_POINTS = 3000                            # more points in view: min / max per group are drawn
+                                                 # (a screen is ~1500 px wide, so nothing visible is lost)
+
+    def __init__(self, keys):
+        self.n = 0
+        self.t = np.zeros(4096)
+        self.y = {k: np.full(4096, np.nan) for k in keys}
+
+    def add_key(self, key):
+        self.y[key] = np.full(len(self.t), np.nan)          # an empty past
+
+    def remove_key(self, key):
+        self.y.pop(key, None)
+
+    def append(self, t, values):
+        if self.n == len(self.t):
+            size = 2 * len(self.t)
+            self.t = np.resize(self.t, size)
+            for k, arr in self.y.items():
+                new = np.full(size, np.nan)
+                new[:self.n] = arr[:self.n]
+                self.y[k] = new
+        self.t[self.n] = t
+        for k, arr in self.y.items():
+            v = values.get(k)
+            arr[self.n] = np.nan if v is None else v
+        self.n += 1
+
+    def first_time(self):
+        return self.t[0] if self.n else None
+
+    def window(self, start, end):
+        """Slice of the samples between start and end (one sample of margin each side)."""
+        times = self.t[:self.n]
+        i0 = max(0, int(np.searchsorted(times, start)) - 1)
+        i1 = min(self.n, int(np.searchsorted(times, end, side="right")) + 1)
+        return slice(i0, i1)
+
+    def view(self, sl, keys):
+        """(times, {key: values}) for a slice. With more than MAX_POINTS samples, groups of samples are
+        replaced by their lowest and highest value, so short spikes stay visible."""
+        t = self.t[sl]
+        count = len(t)
+        if count <= self.MAX_POINTS:
+            return t, {k: self.y[k][sl] for k in keys}
+        groups = self.MAX_POINTS // 2
+        size = count // groups
+        used = groups * size
+        tg = t[:used].reshape(groups, size)
+        t_out = np.column_stack([tg[:, 0], tg[:, -1]]).ravel()          # each group: its first and last time
+        out = {}
+        with np.errstate(all="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)                # all-NaN groups stay NaN
+            for k in keys:
+                yg = self.y[k][sl][:used].reshape(groups, size)
+                lo, hi = np.nanmin(yg, axis=1), np.nanmax(yg, axis=1)
+                first_low = np.nanargmin(np.where(np.isnan(yg), np.inf, yg), axis=1) <= \
+                    np.nanargmax(np.where(np.isnan(yg), -np.inf, yg), axis=1)
+                out[k] = np.column_stack([np.where(first_low, lo, hi), np.where(first_low, hi, lo)]).ravel()
+        return t_out, out
 
 
 class LimitField(QtWidgets.QLineEdit):
