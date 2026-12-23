@@ -13,7 +13,10 @@ Compressor protection (settings.toml [unistat] min_on_s / min_off_s):
     request_on()   ON only once control has been OFF, and the compressor has been seen
                    standing still, for min_off_s; until then it waits
     request_off()  OFF only once control has been ON for min_on_s; until then it waits
+    cancel_on()    drops a waiting ON (stages paused)
     off_now()      a failsafe trip: OFF at once, whatever the times
+    running()      True once control is ON and the status shows it: the stages switch the
+                   heaters ON only then, so both start together
     service()      call every second: sends a waiting ON / OFF when it is due
 The times come from the GUI's own writes and from the status read every period_s
 (control bit and compressor bit; a change on the Unistat panel counts too). The
@@ -182,6 +185,12 @@ class UnistatInterface:
             self.driver.print_state()
 
     #===========================================================
+
+    def running(self, values):
+        """True if temperature control is ON: commanded (or set on the panel) and shown in the status."""
+        return self.driver is not None and bool(self.control) and bool(values.get("control_on"))
+
+    #===========================================================
     #   WRITES (stages, trip, end of test only)
     #   The window sends them with in_background() so it never waits for the network;
     #   take_results() then says which ones failed.
@@ -316,6 +325,14 @@ class UnistatInterface:
         self.pending = (time.time() + left, True, why, tag)
         ev.info(f"Unistat temperature control ON at {self._clock(left)} ({why}): compressor minimum "
                 f"OFF time {UNISTAT_MIN_OFF:g} s")
+
+    #===========================================================
+
+    def cancel_on(self, why):
+        """Drops a waiting ON, so the Unistat does not start by itself. A waiting OFF stays."""
+        if self.pending is not None and self.pending[1]:
+            self.pending = None
+            ev.info(f"Unistat: waiting temperature control ON cancelled ({why})")
 
     #===========================================================
 

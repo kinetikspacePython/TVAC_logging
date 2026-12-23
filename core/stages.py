@@ -10,8 +10,8 @@ finished stage's settings unchanged) the next stage starts.
 An optional [end] section adds a last stage for safe venting: all power supply
 outputs OFF, Unistat setpoint = T_amb + setpoint_offset_K, at most max_C (T_amb read when the stage
 starts, then every 10 min the setpoint follows T_amb up or down),
-until every other sensor is above the live T_amb reading and below max_C. Then the test is complete
-and the TVAC can be vented. After the last
+until the sensors listed in [end] sensors (no list: every sensor except T_amb) are above the live
+T_amb reading and below max_C. Then the test is complete and the TVAC can be vented. After the last
 stage the window switches everything off, saves the log and ends the test.
 
 This file has no window code: the window applies what it decides.
@@ -69,6 +69,19 @@ class Stage:
 
 #===========================================================
 
+def channels_text(channels):
+    """[1, 2, 3, 5] -> "CH1-CH3, CH5"."""
+    runs = []
+    for c in sorted(channels):
+        if runs and c == runs[-1][1] + 1:
+            runs[-1][1] = c
+        else:
+            runs.append([c, c])
+    return ", ".join(f"CH{a}" if a == b else f"CH{a}-CH{b}" for a, b in runs)
+
+
+#===========================================================
+
 def until_text(u):
     """Plain words for an end condition."""
     if u["kind"] in ("any", "all"):
@@ -82,7 +95,7 @@ def until_text(u):
     if u["kind"] in ("above", "below"):
         return f"CH{u['sensor']} {u['kind']} {u['value']:g} °C"
     if u["kind"] == "end":
-        return f"all other sensors above T_amb (CH{u['ambient']}) and below {u['max']:g} °C"
+        return f"{channels_text(u['sensors'])} above T_amb (CH{u['ambient']}) and below {u['max']:g} °C"
     return "manual (Next stage)"
 
 
@@ -310,8 +323,18 @@ def load_plan(path):
             problems.append(f"[end] max_C ({top:g}) must be below the upper trip limit t_max ({plan.limit:g})")
         if amb is not None and len(plan.channels) < 2:
             problems.append("[end]: there must be at least one thermocouple besides T_amb")
+        sensors = end.get("sensors", [c for c in plan.channels if c != amb])    # no list: all except T_amb
+        if (not isinstance(sensors, list) or not sensors
+                or any(isinstance(c, bool) or not isinstance(c, int) for c in sensors)):
+            problems.append(f"[end] sensors = {sensors!r}: must be a list of channel numbers, e.g. [1, 2, 3]")
+        else:
+            missing = [c for c in sensors if c not in plan.channels]
+            if missing:
+                problems.append(f"[end] sensors {missing} are not in [thermocouples]")
+            if amb in sensors:
+                problems.append(f"[end] sensors: CH{amb} is T_amb itself, remove it from the list")
         if amb is not None and top is not None and offset is not None:
-            u = {"kind": "end", "ambient": amb, "max": top, "offset": offset}
+            u = {"kind": "end", "ambient": amb, "max": top, "offset": offset, "sensors": sensors}
             plan.stages.append(Stage(len(plan.stages) + 1, str(end.get("name", "End: temperature stabilisation")),
                                      {}, None, u))
 
@@ -409,7 +432,10 @@ class StageRunner:
 
     When a condition is met and another stage follows, the runner HOLDS for plan.stage_hold seconds
     (hold_until set, state still "running"): the finished stage's outputs stay as they are, and the
-    next stage starts when the hold is over. Pause, Next stage or a new stage cancel the hold."""
+    next stage starts when the hold is over. Pause, Next stage or a new stage cancel the hold.
+
+    waiting = True while a stage that sets the Unistat waits for its temperature control to be ON: the
+    heaters stay OFF and no condition is judged. begin_outputs() ends it and starts the stage's clock."""
 
     def __init__(self, plan):
         self.plan = plan
@@ -420,6 +446,7 @@ class StageRunner:
         self.met_text = ""               # which condition ended the stage (for the event log)
         self.met_since = None
         self.hold_until = None           # time the next stage starts, while holding between stages
+        self.waiting = False             # heaters wait for the Unistat (they start together)
 
     #===========================================================
 
@@ -437,11 +464,18 @@ class StageRunner:
         self.index, self.state, self.pause_reason = index, "running", ""
         self.stage_started = now or time.time()
         self.hold_until = None
+        self.waiting = False
+
+    def begin_outputs(self, now=None):
+        """The Unistat runs: the heaters may go ON and the stage's clock starts now."""
+        self.waiting = False
+        self.stage_started = now or time.time()
 
     def pause(self, reason):
         if self.state == "running":
             self.state, self.pause_reason = "paused", reason
             self.hold_until = None       # on Resume this stage starts again and must meet its condition again
+            self.waiting = False
 
     def resume(self, now=None):
         self.state, self.pause_reason = "running", ""
@@ -494,10 +528,10 @@ class StageRunner:
             amb = state.get(u["ambient"])
             if amb is None:
                 return False, f"no reading from T_amb (CH{u['ambient']})", until_text(u)
-            others = [c for c in self.plan.channels if c != u["ambient"]]
-            out = [c for c in others if state.get(c) is None or not amb < state[c] < u["max"]]
-            text = (f"T_amb {amb:.2f} °C  |  {len(others) - len(out)}/{len(others)} sensors above T_amb "
-                    f"and below {u['max']:g} °C")
+            watched = u["sensors"]
+            out = [c for c in watched if state.get(c) is None or not amb < state[c] < u["max"]]
+            text = (f"T_amb {amb:.2f} °C  |  {len(watched) - len(out)}/{len(watched)} sensors "
+                    f"({channels_text(watched)}) above T_amb and below {u['max']:g} °C")
             if out:
                 shown = [f"CH{c} " + ("-" if state.get(c) is None else f"{state[c]:.2f} °C") for c in out[:4]]
                 text += "  (waiting for " + ", ".join(shown) + (" …" if len(out) > 4 else "") + ")"

@@ -56,7 +56,8 @@ from core.devices.camera_interface import Camera, cv2
 from core.datalog import DataLog, todays_databases, describe
 from core.widgets import Tile, button, NumberBox, LimitField, Alarm, PlotHistory, PALETTE, PSU_COLORS, VIEW_SPANS
 from core import __version__
-from core.stages import load_plan, PlanError, StageRunner, PowerRegulator, END_CHECK_S, END_DEADBAND_K
+from core.stages import (load_plan, PlanError, StageRunner, PowerRegulator, channels_text,
+                         END_CHECK_S, END_DEADBAND_K)
 
 
 UNITS = {"s": 1, "min": 60, "h": 3600}                       # units of the °C/h window
@@ -1255,6 +1256,9 @@ class TvacMonitor(QtWidgets.QMainWindow):
                 if choice is None:
                     return
                 force_unistat = choice == "now"
+                if not force_unistat:
+                    msg += (f"\n\nThe heaters stay OFF until the compressor has been off for "
+                            f"{self.unistat.min_off:g} s. Then the Unistat and the heaters start together.")
         else:
             if not self.failsafe.limits_set:
                 QtWidgets.QMessageBox.information(
@@ -1313,8 +1317,9 @@ class TvacMonitor(QtWidgets.QMainWindow):
         box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
         box.setWindowTitle("Start the compressor?")
         box.setText(why)
-        box.setInformativeText(f"Start the compressor now anyway, or start the test and let the Unistat start "
-                               f"by itself in {left:.0f} s? (The heater starts now in both cases.)\n\n"
+        box.setInformativeText(f"Start the compressor now anyway, or wait {left:.0f} s? The heater starts together "
+                               f"with the Unistat in both cases. If you wait, both start by themselves and the "
+                               f"heater stays OFF until then.\n\n"
                                f"Only start now if you know it has been off long enough.")
         now = box.addButton("Start compressor now", QtWidgets.QMessageBox.ButtonRole.DestructiveRole)
         wait = box.addButton(f"Wait {left:.0f} s", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
@@ -1428,11 +1433,48 @@ class TvacMonitor(QtWidgets.QMainWindow):
     #===========================================================
 
     def apply_stage_outputs(self, force_unistat=False):
-        """Switches the heaters and the Unistat as the running stage says. Pauses if something refuses."""
+        """Switches the Unistat and the heaters as the running stage says. Pauses if something refuses.
+        In a stage that sets the Unistat, the heaters go ON together with it: they stay OFF until its
+        temperature control is ON (wait_for_unistat)."""
         st, n = self.runner.stage, self.runner.stage.number
         if st.is_end:
             self.apply_end_stage(st)
             return
+        if any(w > 0 for w in st.power.values()):
+            why = self.heater_lock_reason()
+            if why:                                          # then the Unistat is not started either
+                self.pause_run(f"heaters cannot go ON: {why}")
+                return
+        if st.setpoint is not None:
+            self.unistat.request_on(st.setpoint, f"stage {n}", force=force_unistat)  # else waits min_off_s
+            if not self.unistat.running(self.uni_values):
+                self.runner.waiting = True
+                self.regulator.clear()
+                self.heaters_off()
+                self.stage_progress = "waiting for the Unistat"
+                ev.info(f"Stage {n}: heaters stay OFF until the Unistat temperature control is ON")
+                return
+        self.apply_heaters(st)
+
+    #===========================================================
+
+    def wait_for_unistat(self):
+        """Every second while a stage waits for the Unistat: once its temperature control is ON, the heaters
+        go ON and the stage's clock starts. (check_unistat pauses if the Unistat does not start.)"""
+        r = self.runner
+        if not self.unistat.connected:
+            self.pause_run("the Unistat is not connected")
+        elif self.unistat.running(self.uni_values):
+            r.begin_outputs()
+            self.stage_progress = "starting"
+            ev.info(f"Stage {r.stage.number}: Unistat temperature control is ON, the stage's clock starts now")
+            self.apply_heaters(r.stage)
+
+    #===========================================================
+
+    def apply_heaters(self, st):
+        """Switches the heaters to the stage's power. Pauses if something refuses."""
+        n = st.number
         targets = {ch: w for ch, w in st.power.items() if w > 0}
         for ch in self.plan.failsafe_channels:
             if ch not in targets and self.rigol.cmd.get(ch):
@@ -1450,8 +1492,6 @@ class TvacMonitor(QtWidgets.QMainWindow):
                         return
                     ev.info(f"Rigol CH{ch} ON (stage {n}, holding {w:g} W)")
         self.regulator.set_targets(targets, self.plan.power_tolerance)
-        if st.setpoint is not None:
-            self.unistat.request_on(st.setpoint, f"stage {n}", force=force_unistat)  # else waits min_off_s
 
     #===========================================================
 
@@ -1503,12 +1543,14 @@ class TvacMonitor(QtWidgets.QMainWindow):
     #===========================================================
 
     def pause_run(self, reason):
-        """Stages wait, heaters OFF. The Unistat keeps its setpoint (a trip has already switched it off)."""
+        """Stages wait, heaters OFF. The Unistat keeps its setpoint (a trip has already switched it off).
+        If it was still waiting to start, it does not start until Resume."""
         if self.runner is None or self.runner.state != "running":
             return
         self.runner.pause(reason)
         self.regulator.clear()
         self.heaters_off()
+        self.unistat.cancel_on("stages paused")
         ev.warning(f"Test stages PAUSED at stage {self.runner.stage.number}: {reason}. Heaters OFF. "
                    f"Press Resume to start the stage again, or Stop test.")
 
@@ -1544,8 +1586,8 @@ class TvacMonitor(QtWidgets.QMainWindow):
         question = f"End stage {r.stage.number} \"{r.stage.name}\" now and {nxt}?"
         if r.stage.is_end:
             question = ("End the test now (Unistat temperature control OFF, log saved)?\n\n"
-                        "The temperatures have NOT stabilised yet. Do not vent the TVAC until every sensor "
-                        "is above T_amb and below the end limit.")
+                        "The temperatures have NOT stabilised yet. Do not vent the TVAC until "
+                        f"{channels_text(r.stage.until['sensors'])} are above T_amb and below the end limit.")
         answer = QtWidgets.QMessageBox.question(self, "Next stage", question)
         if answer != QtWidgets.QMessageBox.StandardButton.Yes:
             return
@@ -1565,6 +1607,9 @@ class TvacMonitor(QtWidgets.QMainWindow):
             if tag == "stage" and not ok and r is not None and r.state == "running":
                 self.pause_run("the Unistat did not take the stage setting")
         if r is None or r.state != "running" or self.failsafe.tripped:
+            return
+        if r.waiting:                                        # heaters OFF, no condition judged yet
+            self.wait_for_unistat()
             return
         self.regulate(psu)                                   # also during the hold: the stage's power is kept
         if r.holding:                                        # condition met: finished stage's settings held
@@ -1588,7 +1633,8 @@ class TvacMonitor(QtWidgets.QMainWindow):
             self.ended_text = ("<span style='color:#2e7d32'><b>TEST COMPLETE: the TVAC can be vented.</b></span> "
                                + self.ended_text)
             box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Icon.Information, "Test complete",
-                                        "Test complete: all sensors are above T_amb and below the end limit.\n\n"
+                                        f"Test complete: {channels_text(r.stage.until['sensors'])} are above T_amb and below "
+                                        f"{r.stage.until['max']:g} °C.\n\n"
                                         "You can proceed with venting the TVAC.", parent=self)
             box.setModal(False)
             box.show()
@@ -1938,9 +1984,12 @@ class TvacMonitor(QtWidgets.QMainWindow):
             r = self.runner
             text += (f"  -  STAGE {r.stage.number}/{len(self.plan.stages)}" if r.state == "running"
                      else "  -  STAGES PAUSED")
+            if r.waiting:
+                text += "  -  WAITING FOR UNISTAT"
             if r.stage.is_end and bg == "#2e7d32":          # only when nothing more urgent is shown
                 bg = "#ef6c00"
-                text = f"DO NOT VENT  -  waiting for temperature stabilisation  -  {text}"
+                text = (f"DO NOT VENT  -  waiting for {channels_text(r.stage.until['sensors'])} to stabilise"
+                        f"  -  {text}")
             elif r.stage.is_end:
                 text += "  -  DO NOT VENT"
         elif self.datalog.active:
@@ -2042,11 +2091,17 @@ class TvacMonitor(QtWidgets.QMainWindow):
             body = (f"<span style='color:#ef6c00'><b>Waiting for temperature stabilisation: DO NOT VENT the TVAC"
                     f"</b></span><br>Unistat {uni} &nbsp;·&nbsp; {self.stage_progress} &nbsp;·&nbsp; "
                     f"waiting {self.duration_text(r.elapsed())}")
+        elif r.waiting:
+            heat = "heaters and Unistat start together" if any(w > 0 for w in st.power.values()) else "Unistat starts"
+            when = (f"at {time.strftime('%H:%M:%S', time.localtime(self.unistat.pending[0]))} (compressor protection)"
+                    if self.unistat.pending else "now (waiting for the Unistat to report ON)")
+            body = (f"until {st.until_text()} &nbsp;·&nbsp; stage time starts with the Unistat"
+                    f"<br><span style='color:#ef6c00'><b>Waiting</b>: {heat} {when}</span>")
         else:
             body = (f"until {st.until_text()} &nbsp;·&nbsp; {self.stage_progress} &nbsp;·&nbsp; "
                     f"stage running {self.duration_text(r.elapsed())}")
         waiting = self.unistat.pending_text()
-        if waiting:
+        if waiting and not r.waiting:
             body += f"<br><span style='color:#ef6c00'>Unistat: {waiting}</span>"
         self.lbl_stage.setText(f"{head}<br>{body}")
         self.btn_pause.setText("Resume" if r.state == "paused" else "Pause")

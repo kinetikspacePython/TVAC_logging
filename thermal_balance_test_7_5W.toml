@@ -1,0 +1,62 @@
+[test]
+name = "Thermal Balance Test"
+hold_between_stages_s = 5         # s, pause between one stage and the next
+
+[failsafe]
+t_max = 100.0                     # °C, upper trip limit
+t_min = -60.0                     # °C, lower trip limit
+
+[thermocouples]                   # logger channel = name
+1 = "Heater"
+2 = "Link Cover"
+3 = "Link"
+4 = "Joint Output 1"
+5 = "Joint Output 2"
+6 = "Joint Input 1"
+7 = "Joint Input 2"
+8 = "Fixture plate"
+9 = "TVAC base plate"
+10 = "Wall top"
+11 = "Wall left"
+12 = "Wall right"
+13 = "Wall back"
+14 = "Wall front"
+15 = "T_amb"                      # chamber outside wall (ambient reference)
+
+[rigol]
+failsafe_channels = [1]           # power supply channel of the heater
+power_tolerance_pct = 1.0         # %
+
+[rigol.channel_settings.1]
+voltage = 2.0                     # V, start voltage
+current = 1.5                     # A, current limit
+ovp = 28.0                        # V, over-voltage protection
+ocp = 1.6                         # A, over-current protection
+
+[steady_state]
+window_h = 5.0                    # h, period looked at
+average_s = 60                    # s, 1-minute means
+max_variation_K = 0.5             # K, max - min over the period
+
+[[stage]]
+name = "Plateau 1: -50 °C, 7.5 W"
+heater_power_W = { 1 = 7.5 }
+unistat_setpoint_C = -50.0
+until = { steady_state = [1, 2, 3, 4, 5, 6, 7, 8, 9] }
+
+[[stage]]
+name = "Plateau 2: -15 °C, 7.5 W"
+heater_power_W = { 1 = 7.5 }
+unistat_setpoint_C = -15.0
+until = { steady_state = [1, 2, 3, 4, 5, 6, 7, 8, 9] }
+
+[[stage]]
+name = "Plateau 3: 20 °C, 7.5 W"
+heater_power_W = { 1 = 7.5 }
+unistat_setpoint_C = 20.0
+until = { steady_state = [1, 2, 3, 4, 5, 6, 7, 8, 9] }
+
+[end]
+sensors = [1, 2, 3, 4, 5, 6, 7, 8, 9]   # must be above T_amb and below max_C before venting
+max_C = 40.0                      # °C, upper limit for venting
+setpoint_offset_K = 5.0           # K, Unistat setpoint = T_amb + this

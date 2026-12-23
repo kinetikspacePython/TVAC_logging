@@ -101,12 +101,13 @@ until = { all = [ { sensor = 12, above = 30.0 }, { sensor = 20, above = 30.0 }] 
 #   All power supply outputs OFF; the Unistat setpoint = T_amb + setpoint_offset_K (at most max_C),
 #   with T_amb read when the stage starts and again every 10 min: the setpoint follows T_amb
 #   up or down (changes under 0.2 K are skipped; temperature control stays ON).
-#   The window shows "DO NOT VENT" until EVERY sensor except T_amb is above the
-#   current T_amb reading and below max_C, then "TEST COMPLETE: VENTING ALLOWED".
+#   The window shows "DO NOT VENT" until every sensor listed in sensors (no list: every
+#   sensor except T_amb) is above the current T_amb reading and below max_C, then "TEST COMPLETE: VENTING ALLOWED".
 #   Needs a thermocouple named "T_amb" in [thermocouples] (e.g. 17 = "T_amb"),
 #   or ambient_sensor = <channel> below. Remove the # signs to use it.
 # ---------------------------------------------------------------------------
 # [end]
-# max_C = 40.0                    # °C, every sensor must be below this before venting
+# max_C = 40.0                    # °C, the sensors must be below this before venting
 # setpoint_offset_K = 5.0         # K, Unistat setpoint = T_amb + this
+# sensors = [11, 12, 13]          # these must be above T_amb and below max_C (no line = all except T_amb)
 # ambient_sensor = 17             # only if the T_amb channel is not named "T_amb"

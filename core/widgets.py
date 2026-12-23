@@ -203,7 +203,8 @@ class PlotHistory:
                 first_low = np.nanargmin(np.where(np.isnan(yg), np.inf, yg), axis=1) <= \
                     np.nanargmax(np.where(np.isnan(yg), -np.inf, yg), axis=1)
                 out[k] = np.column_stack([np.where(first_low, lo, hi), np.where(first_low, hi, lo)]).ravel()
-        return t_out, out
+        # the samples left over after the last full group (the newest ones) are drawn as they are
+        return np.concatenate([t_out, t[used:]]), {k: np.concatenate([v, self.y[k][sl][used:]]) for k, v in out.items()}
 
 
 class LimitField(QtWidgets.QLineEdit):

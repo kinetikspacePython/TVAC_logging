@@ -13,4 +13,4 @@ TVAC GUI building blocks. Start the GUI with main.py, not from here.
         camera_interface.py          USB camera or camera_server.py stream, snapshots
 """
 
-__version__ = "v2026.0.4"          # also the git tag of this version
+__version__ = "v2026.0.5"          # also the git tag of this version
